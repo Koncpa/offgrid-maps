@@ -216,5 +216,44 @@ class LocationTrackingServiceTest {
 
         controller.destroy()
     }
+
+    @Test
+    fun adaptiveHardwareGpsCadence_switchesOnScreenOffStationaryPauseAndResumesOnMovement() {
+        val controller = Robolectric.buildService(LocationTrackingService::class.java).create()
+        val service = controller.get()
+
+        // 1. Start tracking -> INTERACTIVE (1500 ms, 1.0 m)
+        service.onStartCommand(Intent(context, LocationTrackingService::class.java).setAction(LocationTrackingService.ACTION_START), 0, 1)
+        assertEquals(LocationTrackingService.HardwareGpsCadence.INTERACTIVE, service.activeHardwareGpsCadence)
+
+        // 2. Screen off -> BACKGROUND (4000 ms, 2.0 m)
+        service.onStartCommand(Intent(context, LocationTrackingService::class.java).setAction(LocationTrackingService.ACTION_SCREEN_OFF), 0, 2)
+        assertEquals(LocationTrackingService.HardwareGpsCadence.BACKGROUND, service.activeHardwareGpsCadence)
+
+        // 3. Dwell within 3 m for >= 45 s -> STATIONARY (10 000 ms, 3.0 m)
+        val anchor = makeLocation(49.12000, 16.33000)
+        Shadows.shadowOf(locationManager).simulateLocation(anchor)
+        Shadows.shadowOf(context.mainLooper).idle()
+        assertEquals(LocationTrackingService.HardwareGpsCadence.BACKGROUND, service.activeHardwareGpsCadence)
+
+        ShadowSystemClock.advanceBy(Duration.ofSeconds(46))
+        // Tiny 1 m drift (< 3 m radius) triggers stationary transition via fused/hardware callback
+        val slightDrift = makeLocation(49.120005, 16.330005)
+        service.locationCallback.onLocationResult(LocationResult.create(listOf(slightDrift)))
+        assertEquals(LocationTrackingService.HardwareGpsCadence.STATIONARY, service.activeHardwareGpsCadence)
+
+        // 4. Move > 3 m (~15 m) -> exits stationary pause back to BACKGROUND (since screen is still off)
+        ShadowSystemClock.advanceBy(Duration.ofSeconds(11))
+        val resumedWalking = makeLocation(49.12015, 16.33000)
+        Shadows.shadowOf(locationManager).simulateLocation(resumedWalking)
+        Shadows.shadowOf(context.mainLooper).idle()
+        assertEquals(LocationTrackingService.HardwareGpsCadence.BACKGROUND, service.activeHardwareGpsCadence)
+
+        // 5. Screen on -> snaps immediately back to INTERACTIVE (1500 ms)
+        service.onStartCommand(Intent(context, LocationTrackingService::class.java).setAction(LocationTrackingService.ACTION_SCREEN_ON), 0, 3)
+        assertEquals(LocationTrackingService.HardwareGpsCadence.INTERACTIVE, service.activeHardwareGpsCadence)
+
+        controller.destroy()
+    }
 }
 

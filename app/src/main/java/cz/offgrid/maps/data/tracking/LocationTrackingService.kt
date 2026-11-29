@@ -37,9 +37,21 @@ class LocationTrackingService : Service() {
     private var lastNotificationMillis = 0L
     private var lastNotifiedDistanceMeters = 0.0
     private var lastCheckpointPointsCount = 0
+    internal enum class HardwareGpsCadence(val minTimeMs: Long, val minDistanceMeters: Float) {
+        INTERACTIVE(1500L, 1.0f),
+        BACKGROUND(4000L, 2.0f),
+        STATIONARY(10_000L, 3.0f)
+    }
+
     private var isScreenInteractive = true
+    private var isStationary = false
+    private var stationaryAnchorLat = Double.NaN
+    private var stationaryAnchorLon = Double.NaN
+    private var stationarySinceMs = 0L
     private var isBatteryReceiverRegistered = false
     private var isWatchHardwareGpsActive = false
+    internal var activeHardwareGpsCadence: HardwareGpsCadence? = null
+        private set
     private var isStopping = false
     private var lastHardwareGpsElapsedRealtimeNs = 0L
 
@@ -120,6 +132,13 @@ class LocationTrackingService : Service() {
         )
         TrackingManager.addPoint(point)
 
+        val nowElapsedMs = SystemClock.elapsedRealtime()
+        val nowStationary = evaluateStationaryState(location.latitude, location.longitude, nowElapsedMs)
+        if (nowStationary != isStationary) {
+            isStationary = nowStationary
+            enableWatchHardwareGps()
+        }
+
         // Save recovery checkpoint to disk asynchronously every 10 recorded points
         val currentPoints = TrackingManager.trackPoints.value
         if (currentPoints.size - lastCheckpointPointsCount >= 10) {
@@ -134,6 +153,25 @@ class LocationTrackingService : Service() {
         updateNotificationThrottled()
     }
 
+    internal fun evaluateStationaryState(lat: Double, lon: Double, nowElapsedMs: Long): Boolean {
+        if (stationaryAnchorLat.isNaN() || stationaryAnchorLon.isNaN()) {
+            stationaryAnchorLat = lat
+            stationaryAnchorLon = lon
+            stationarySinceMs = nowElapsedMs
+            return false
+        }
+        val driftMeters = TrackingManager.calculateDistanceMeters(
+            stationaryAnchorLat, stationaryAnchorLon, lat, lon
+        )
+        if (driftMeters > STATIONARY_RADIUS_METERS) {
+            stationaryAnchorLat = lat
+            stationaryAnchorLon = lon
+            stationarySinceMs = nowElapsedMs
+            return false
+        }
+        return (nowElapsedMs - stationarySinceMs) >= STATIONARY_DWELL_MS
+    }
+
     @SuppressLint("MissingPermission")
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
@@ -142,6 +180,9 @@ class LocationTrackingService : Service() {
             ACTION_SCREEN_ON -> {
                 if (TrackingManager.isTracking.value && !isScreenInteractive) {
                     isScreenInteractive = true
+                    isStationary = false
+                    stationaryAnchorLat = Double.NaN
+                    stationaryAnchorLon = Double.NaN
                     fusedLocationClient.flushLocations()
                     registerLocationRequest(interactive = true)
                 }
@@ -154,6 +195,10 @@ class LocationTrackingService : Service() {
             }
             ACTION_FLUSH_NOW -> {
                 if (TrackingManager.isTracking.value) {
+                    isStationary = false
+                    stationaryAnchorLat = Double.NaN
+                    stationaryAnchorLon = Double.NaN
+                    enableWatchHardwareGps()
                     fusedLocationClient.flushLocations()
                     try {
                         val lastHw = locationManager?.getLastKnownLocation(LocationManager.GPS_PROVIDER)
@@ -176,6 +221,10 @@ class LocationTrackingService : Service() {
         lastNotifiedDistanceMeters = 0.0
         lastCheckpointPointsCount = 0
         isScreenInteractive = true
+        isStationary = false
+        stationaryAnchorLat = Double.NaN
+        stationaryAnchorLon = Double.NaN
+        stationarySinceMs = 0L
         isStopping = false
         lastHardwareGpsElapsedRealtimeNs = 0L
 
@@ -259,18 +308,24 @@ class LocationTrackingService : Service() {
 
     @SuppressLint("MissingPermission")
     private fun enableWatchHardwareGps() {
-        if (!TrackingManager.isTracking.value || isWatchHardwareGpsActive) return
+        if (!TrackingManager.isTracking.value) return
+        val desiredCadence = resolveHardwareGpsCadence(isScreenInteractive, isStationary)
+        if (isWatchHardwareGpsActive && activeHardwareGpsCadence == desiredCadence) return
         try {
             val lm = locationManager
             if (lm != null && lm.allProviders.contains(LocationManager.GPS_PROVIDER)) {
+                if (isWatchHardwareGpsActive) {
+                    lm.removeUpdates(hardwareGpsListener)
+                }
                 lm.requestLocationUpdates(
                     LocationManager.GPS_PROVIDER,
-                    1500L,
-                    1.0f,
+                    desiredCadence.minTimeMs,
+                    desiredCadence.minDistanceMeters,
                     hardwareGpsListener,
                     Looper.getMainLooper()
                 )
                 isWatchHardwareGpsActive = true
+                activeHardwareGpsCadence = desiredCadence
             }
         } catch (_: Exception) {
         }
@@ -282,6 +337,7 @@ class LocationTrackingService : Service() {
         } catch (_: Exception) {
         }
         isWatchHardwareGpsActive = false
+        activeHardwareGpsCadence = null
     }
 
     private fun stopTracking(emergencyLowBattery: Boolean) {
@@ -421,6 +477,17 @@ class LocationTrackingService : Service() {
         private const val CHANNEL_ID = "offgrid_tracking_channel"
         private const val NOTIFICATION_ID = 1001
         private const val LOW_BATTERY_THRESHOLD_PCT = 5
+        internal const val STATIONARY_RADIUS_METERS = 3.0
+        internal const val STATIONARY_DWELL_MS = 45_000L
+
+        internal fun resolveHardwareGpsCadence(
+            isScreenInteractive: Boolean,
+            isStationary: Boolean
+        ): HardwareGpsCadence = when {
+            isStationary -> HardwareGpsCadence.STATIONARY
+            isScreenInteractive -> HardwareGpsCadence.INTERACTIVE
+            else -> HardwareGpsCadence.BACKGROUND
+        }
 
         fun start(context: Context) {
             val intent = Intent(context, LocationTrackingService::class.java).apply {

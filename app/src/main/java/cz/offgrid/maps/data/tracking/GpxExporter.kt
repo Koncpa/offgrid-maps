@@ -10,12 +10,22 @@ import android.provider.MediaStore
 import android.provider.OpenableColumns
 import androidx.core.content.FileProvider
 import cz.offgrid.maps.domain.model.TrackPoint
+import org.xml.sax.Attributes
+import org.xml.sax.InputSource
+import org.xml.sax.helpers.DefaultHandler
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.InputStream
+import java.io.Reader
+import java.io.StringReader
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
+import javax.xml.parsers.SAXParserFactory
+import kotlin.math.abs
 import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 
 /**
  * Summary statistics parsed from a saved GPX route/track file.
@@ -33,14 +43,8 @@ object GpxExporter {
 
     private const val RECOVERY_FILE_NAME = ".active_recovery.gpx"
 
-    // Supports both <trkpt> (recorded track) and <rtept> (planned route from Mapy.com) including multiline tags
-    private val pointTagRegex = Regex(
-        """<(?:trkpt|rtept)\b([^>]*?)(?:/>|>(.*?)</(?:trkpt|rtept)>)""",
-        setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE)
-    )
-    private val latAttrRegex = Regex("""\blat\s*=\s*["']([0-9.+-]+)["']""", RegexOption.IGNORE_CASE)
-    private val lonAttrRegex = Regex("""\blon\s*=\s*["']([0-9.+-]+)["']""", RegexOption.IGNORE_CASE)
-    private val eleTagRegex = Regex("""<ele>\s*([0-9.+-]+)\s*</ele>""", RegexOption.IGNORE_CASE)
+    /** Hard cap (10 MB) for untrusted GPX imports to prevent watch OOM or flash exhaustion. */
+    internal const val MAX_IMPORT_BYTES = 10L * 1024L * 1024L
 
     /**
      * Saves recorded track points to a .gpx file in internal storage (`/files/tracks/`)
@@ -119,12 +123,44 @@ object GpxExporter {
     }
 
     /**
-     * Imports a .gpx file from a Uri (e.g. system file picker or Bluetooth / Quick Share).
+     * Reads UTF-8 text from [input] up to [maxBytes], returning `null` if the stream exceeds the cap.
      */
-    fun importGpxFromUri(context: Context, uri: Uri): File? {
+    internal fun readBoundedUtf8(input: InputStream, maxBytes: Long = MAX_IMPORT_BYTES): String? {
+        val baos = ByteArrayOutputStream()
+        val buf = ByteArray(16 * 1024)
+        var total = 0L
+        while (true) {
+            val n = input.read(buf)
+            if (n < 0) break
+            total += n
+            if (total > maxBytes) return null
+            if (n > 0) baos.write(buf, 0, n)
+        }
+        return baos.toString(Charsets.UTF_8.name())
+    }
+
+    /**
+     * Picks a non-colliding `.gpx` destination inside [tracksDir] so imports never silently overwrite saved hikes.
+     */
+    internal fun resolveNonCollidingGpxFile(tracksDir: File, baseName: String): File {
+        val first = File(tracksDir, "$baseName.gpx")
+        if (!first.exists()) return first
+        for (suffix in 2..999) {
+            val candidate = File(tracksDir, "${baseName}_$suffix.gpx")
+            if (!candidate.exists()) return candidate
+        }
+        return File(tracksDir, "${baseName}_${System.currentTimeMillis()}.gpx")
+    }
+
+    /**
+     * Imports a .gpx file from a Uri (e.g. system file picker or Bluetooth / Quick Share).
+     * Enforces [maxBytes] size cap and avoids overwriting existing tracks with identical names.
+     */
+    fun importGpxFromUri(context: Context, uri: Uri, maxBytes: Long = MAX_IMPORT_BYTES): File? {
         return try {
-            val content = context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
-                ?: return null
+            val content = context.contentResolver.openInputStream(uri)?.use { stream ->
+                readBoundedUtf8(stream, maxBytes)
+            } ?: return null
             val points = parseGpxContent(content)
             if (points.isEmpty()) return null
 
@@ -133,10 +169,11 @@ object GpxExporter {
                 ?.removeSuffix(".GPX")
                 ?.replace(Regex("""[^a-zA-Z0-9_\-ěščřžýáíéúůťďňĚŠČŘŽÝÁÍÉÚŮŤĎŇ ]"""), "_")
                 ?.trim()
+                ?.take(80)
                 ?.takeIf { it.isNotEmpty() }
                 ?: "import_${SimpleDateFormat("MMdd_HHmm", Locale.US).format(Date())}"
 
-            val targetFile = File(getTracksDir(context), "$rawName.gpx")
+            val targetFile = resolveNonCollidingGpxFile(getTracksDir(context), rawName)
             targetFile.writeText(content)
             targetFile
         } catch (_: Exception) {
@@ -277,8 +314,11 @@ object GpxExporter {
 
         for (pt in points) {
             sb.append("""      <trkpt lat="${pt.latitude}" lon="${pt.longitude}">""")
-            if (pt.altitudeMeters != null) {
-                sb.append("""<ele>${"%.1f".format(Locale.US, pt.altitudeMeters)}</ele>""")
+            val ele = pt.altitudeMeters
+            if (ele != null && ele.isFinite()) {
+                sb.append("<ele>")
+                appendFixed1Decimal(sb, ele)
+                sb.append("</ele>")
             }
             val timeStr = isoFormatter.format(Date(pt.timestampMillis))
             sb.append("""<time>$timeStr</time>""")
@@ -289,6 +329,15 @@ object GpxExporter {
         sb.appendLine("""  </trk>""")
         sb.appendLine("""</gpx>""")
         return sb.toString()
+    }
+
+    internal fun appendFixed1Decimal(sb: StringBuilder, value: Double) {
+        val scaled = (value * 10.0).roundToLong()
+        if (scaled < 0L) sb.append('-')
+        val absScaled = abs(scaled)
+        sb.append(absScaled / 10L)
+        sb.append('.')
+        sb.append(absScaled % 10L)
     }
 
     private fun escapeXml(text: String): String {
@@ -337,7 +386,7 @@ object GpxExporter {
             for (extFile in files) {
                 if (deletedNames.contains(extFile.name)) continue
                 val target = File(internalTracksDir, extFile.name)
-                if (!target.exists() && extFile.length() > 0L) {
+                if (!target.exists() && extFile.length() in 1L..MAX_IMPORT_BYTES) {
                     try {
                         extFile.copyTo(target, overwrite = false)
                     } catch (_: Exception) {
@@ -348,39 +397,121 @@ object GpxExporter {
     }
 
     /**
-     * Parses route points from a GPX 1.1 file (supports both `<trkpt>` and `<rtept>` from Mapy.com).
+     * Parses route points from a GPX 1.1 file via streaming [XmlPullParser]
+     * (supports both `<trkpt>` and `<rtept>` from Mapy.com, O(N), zero ReDoS, XXE-safe).
      */
     fun parseGpxFile(file: File): List<TrackPoint> {
-        if (!file.exists()) return emptyList()
+        if (!file.exists() || file.length() > MAX_IMPORT_BYTES) return emptyList()
         return try {
-            parseGpxContent(file.readText())
+            file.bufferedReader(Charsets.UTF_8).use { reader ->
+                parseGpxStream(reader)
+            }
         } catch (_: Exception) {
             emptyList()
         }
     }
 
     /**
-     * Parses route points from GPX 1.1 XML content (independent of lat/lon attribute order or line breaks).
+     * Parses route points from GPX 1.1 XML content via streaming [XmlPullParser]
+     * (independent of lat/lon attribute order, namespaces, or line breaks).
      */
     fun parseGpxContent(xmlContent: String): List<TrackPoint> {
-        val points = mutableListOf<TrackPoint>()
-        for (match in pointTagRegex.findAll(xmlContent)) {
-            val attrs = match.groupValues[1]
-            val innerBody = match.groupValues[2]
+        if (xmlContent.isBlank()) return emptyList()
+        return parseGpxStream(StringReader(xmlContent))
+    }
 
-            val lat = latAttrRegex.find(attrs)?.groupValues?.get(1)?.toDoubleOrNull()
-            val lon = lonAttrRegex.find(attrs)?.groupValues?.get(1)?.toDoubleOrNull()
-            if (lat != null && lon != null) {
-                val ele = eleTagRegex.find(innerBody)?.groupValues?.get(1)?.toDoubleOrNull()
-                points.add(
-                    TrackPoint(
-                        latitude = lat,
-                        longitude = lon,
-                        altitudeMeters = ele,
-                        timestampMillis = 0L
-                    )
-                )
+    internal fun parseGpxStream(reader: Reader): List<TrackPoint> {
+        val points = mutableListOf<TrackPoint>()
+        try {
+            val factory = SAXParserFactory.newInstance().apply {
+                isNamespaceAware = false
+                isValidating = false
+                listOf(
+                    "http://apache.org/xml/features/disallow-doctype-decl" to true,
+                    "http://xml.org/sax/features/external-general-entities" to false,
+                    "http://xml.org/sax/features/external-parameter-entities" to false,
+                    "http://apache.org/xml/features/nonvalidating/load-external-dtd" to false
+                ).forEach { (feature, value) ->
+                    try {
+                        setFeature(feature, value)
+                    } catch (_: Exception) {
+                    }
+                }
             }
+            val parser = factory.newSAXParser()
+            val handler = object : DefaultHandler() {
+                private var inPointTag = false
+                private var currentLat: Double? = null
+                private var currentLon: Double? = null
+                private var currentEle: Double? = null
+                private var inEleTag = false
+                private val eleBuf = StringBuilder(16)
+
+                override fun resolveEntity(publicId: String?, systemId: String?): InputSource {
+                    return InputSource(StringReader(""))
+                }
+
+                override fun startElement(uri: String?, localName: String?, qName: String?, attributes: Attributes?) {
+                    val name = qName ?: localName ?: return
+                    if (name.equals("trkpt", ignoreCase = true) || name.equals("rtept", ignoreCase = true)) {
+                        var lat: Double? = null
+                        var lon: Double? = null
+                        if (attributes != null) {
+                            for (i in 0 until attributes.length) {
+                                val attrName = attributes.getQName(i)
+                                if (attrName.equals("lat", ignoreCase = true)) {
+                                    lat = attributes.getValue(i)?.trim()?.toDoubleOrNull()
+                                } else if (attrName.equals("lon", ignoreCase = true)) {
+                                    lon = attributes.getValue(i)?.trim()?.toDoubleOrNull()
+                                }
+                            }
+                        }
+                        if (lat != null && lon != null && lat in -90.0..90.0 && lon in -180.0..180.0) {
+                            inPointTag = true
+                            currentLat = lat
+                            currentLon = lon
+                            currentEle = null
+                        } else {
+                            inPointTag = false
+                        }
+                    } else if (inPointTag && name.equals("ele", ignoreCase = true)) {
+                        inEleTag = true
+                        eleBuf.setLength(0)
+                    }
+                }
+
+                override fun characters(ch: CharArray, start: Int, length: Int) {
+                    if (inEleTag) {
+                        eleBuf.append(ch, start, length)
+                    }
+                }
+
+                override fun endElement(uri: String?, localName: String?, qName: String?) {
+                    val name = qName ?: localName ?: return
+                    if (inEleTag && name.equals("ele", ignoreCase = true)) {
+                        currentEle = eleBuf.toString().trim().toDoubleOrNull()
+                        inEleTag = false
+                    } else if (inPointTag && (name.equals("trkpt", ignoreCase = true) || name.equals("rtept", ignoreCase = true))) {
+                        val lat = currentLat
+                        val lon = currentLon
+                        if (lat != null && lon != null) {
+                            points.add(
+                                TrackPoint(
+                                    latitude = lat,
+                                    longitude = lon,
+                                    altitudeMeters = currentEle,
+                                    timestampMillis = 0L
+                                )
+                            )
+                        }
+                        inPointTag = false
+                        inEleTag = false
+                    }
+                }
+            }
+            parser.parse(InputSource(reader), handler)
+        } catch (_: Exception) {
+            // Gracefully return any valid points parsed before malformed XML / security rejection
         }
         return points
     }

@@ -127,10 +127,34 @@ object TrackingManager {
         }
     }
 
+    @Volatile
+    private var plannedSuffixDistanceMeters: DoubleArray = DoubleArray(0)
+    @Volatile
+    private var plannedSuffixAscentMeters: DoubleArray = DoubleArray(0)
+
     /**
-     * Sets or clears the active planned GPX route for map navigation.
+     * Sets or clears the active planned GPX route for map navigation and precomputes cumulative
+     * suffix distance/ascent arrays once so remaining-route queries avoid repeated Haversine loops.
      */
     fun setPlannedRoute(name: String?, points: List<TrackPoint>) {
+        if (points.size >= 2) {
+            val suffixDist = DoubleArray(points.size)
+            val suffixAsc = DoubleArray(points.size)
+            for (i in points.size - 2 downTo 0) {
+                val a = points[i]
+                val b = points[i + 1]
+                suffixDist[i] = suffixDist[i + 1] + calculateDistanceMeters(a.latitude, a.longitude, b.latitude, b.longitude)
+                val altA = a.altitudeMeters
+                val altB = b.altitudeMeters
+                val climb = if (altA != null && altB != null && altB > altA) (altB - altA) else 0.0
+                suffixAsc[i] = suffixAsc[i + 1] + climb
+            }
+            plannedSuffixDistanceMeters = suffixDist
+            plannedSuffixAscentMeters = suffixAsc
+        } else {
+            plannedSuffixDistanceMeters = DoubleArray(0)
+            plannedSuffixAscentMeters = DoubleArray(0)
+        }
         _plannedRouteName.value = name
         _plannedRoutePoints.value = points
         _isOffRoute.value = false
@@ -233,6 +257,8 @@ object TrackingManager {
         _lastSavedSummary.value = null
         _plannedRouteName.value = null
         _plannedRoutePoints.value = emptyList()
+        plannedSuffixDistanceMeters = DoubleArray(0)
+        plannedSuffixAscentMeters = DoubleArray(0)
         _isOffRoute.value = false
     }
 
@@ -326,34 +352,31 @@ object TrackingManager {
 
     /**
      * Computes remaining distance (km) and remaining positive ascent (m) along the active planned GPX route
-     * from the vertex closest to [currentLat], [currentLon] to the finish.
+     * from the vertex closest to [currentLat], [currentLon] to the finish using precomputed suffix tables.
      */
     fun calculateRemainingRouteStats(currentLat: Double, currentLon: Double): Pair<Double, Int>? {
         val route = _plannedRoutePoints.value
-        if (route.size < 2) return null
+        val suffixDist = plannedSuffixDistanceMeters
+        val suffixAsc = plannedSuffixAscentMeters
+        if (route.size < 2 || suffixDist.size != route.size || suffixAsc.size != route.size) return null
+
+        val cosLat = cos(Math.toRadians(currentLat))
+        val metersPerDegLat = 111132.0
+        val metersPerDegLon = 111319.5 * cosLat
 
         var closestIdx = 0
-        var minDist = Double.MAX_VALUE
+        var minDistSq = Double.POSITIVE_INFINITY
         for (i in route.indices) {
-            val d = calculateDistanceMeters(currentLat, currentLon, route[i].latitude, route[i].longitude)
-            if (d < minDist) {
-                minDist = d
+            val pt = route[i]
+            val dy = (pt.latitude - currentLat) * metersPerDegLat
+            val dx = (pt.longitude - currentLon) * metersPerDegLon
+            val distSq = dx * dx + dy * dy
+            if (distSq < minDistSq) {
+                minDistSq = distSq
                 closestIdx = i
             }
         }
 
-        var remMeters = 0.0
-        var remAscent = 0.0
-        for (i in closestIdx until route.size - 1) {
-            val a = route[i]
-            val b = route[i + 1]
-            remMeters += calculateDistanceMeters(a.latitude, a.longitude, b.latitude, b.longitude)
-            val altA = a.altitudeMeters
-            val altB = b.altitudeMeters
-            if (altA != null && altB != null && altB > altA) {
-                remAscent += (altB - altA)
-            }
-        }
-        return (remMeters / 1000.0) to remAscent.roundToInt()
+        return (suffixDist[closestIdx] / 1000.0) to suffixAsc[closestIdx].roundToInt()
     }
 }

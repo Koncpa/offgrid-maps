@@ -97,25 +97,25 @@ Prioritized engineering audit backlog prepared after the `v1.0.0` release (`vers
   - Throttle `saveLastKnownCenter` (save on `> 150 m` move or `ON_PAUSE`) and `saveCalibrationToPrefs` (at most every `60 s` or `> 2 m` offset shift) instead of flushing XML to flash on every 1.5 s GPS fix.
 
 ### P2 – Medium Priority (Security Hardening & All-Day Trek Efficiency)
-- [ ] **5. Hardened GPX import (`XmlPullParser`, size cap & non-destructive naming)** (`GpxExporter.kt`):
-  - Enforce a maximum import size limit (e.g. `10 MB`) for untrusted `ACTION_VIEW` / picker URIs.
-  - Replace regex-based `pointTagRegex` (`DOT_MATCHES_ALL`) with streaming `XmlPullParser` (O(N), zero ReDoS, XXE-safe).
-  - Avoid silently overwriting an existing saved track with the same sanitized filename by appending a numeric suffix on collision.
-- [ ] **6. Defense-in-depth validation for downloaded packages & URLs** (`OfflineRegionHelper.kt`, `ContourTileManager.kt`):
+- [x] **5. Hardened GPX import (streaming SAX XML parser, size cap & non-destructive naming)** (`GpxExporter.kt`):
+  - Enforce a maximum import size limit (`10 MB`) for untrusted `ACTION_VIEW` / picker URIs and external folder sync.
+  - Replaced regex-based `pointTagRegex` (`DOT_MATCHES_ALL`) with streaming XXE-hardened `SAXParserFactory` (`O(N)`, zero ReDoS, `disallow-doctype-decl`, empty `resolveEntity`).
+  - Avoid silently overwriting an existing saved track with the same sanitized filename by appending a numeric suffix (`_2`, `_3`, …) on collision.
+- [x] **6. Defense-in-depth validation for downloaded packages & URLs** (`OfflineRegionHelper.kt`, `ContourTileManager.kt`):
   - Validate `preset.id` against `^[a-z0-9_-]{1,64}$` and verify canonical target paths stay within `github_regions/`.
-  - Strictly parse `z/x/y` coordinates via `toIntOrNull()` in `ContourTileManager.importTilePackageToDir(...)`.
-  - Enforce an `https://` + allowed-host check on catalog `releaseBaseUrl` (`*.workers.dev`, `github.com`, `raw.githubusercontent.com`) and add a max decompressed byte cap in `streamFeatureArrayFromGzip(...)` against GZIP bombs.
-- [ ] **7. Adaptive hardware `GPS_PROVIDER` cadence for screen-off & stationary pauses** (`LocationTrackingService.kt`):
+  - Strictly parse `z/x/y` coordinates via `toIntOrNull()` with zoom-range checks and a `64 MB` GZIP bomb cap in `ContourTileManager.importTilePackageToDir(...)`.
+  - Enforce an `https://` + allowlisted-host check on catalog `releaseBaseUrl` (`*.workers.dev`, `*.r2.dev`, `*.appmanufacture.dev`, `github.com`, `raw.githubusercontent.com`) and added a `64 MB` max decompressed byte cap in `streamFeatureArrayFromGzip(...)`.
+- [x] **7. Adaptive hardware `GPS_PROVIDER` cadence for screen-off & stationary pauses** (`LocationTrackingService.kt`):
   - Mirror `interactive` / screen-off intervals (`1500 ms` → `4000 ms`) and stationary hysteresis (`10000 ms` after staying within `3 m` for `>= 45 s`) on `LocationManager.GPS_PROVIDER`, backed by unit tests.
-- [ ] **8. Lazy overlay computations & precomputed GPX suffix stats** (`MapScreen.kt`, `TrackingManager.kt`):
-  - Compute `nearbyRegions` (476 Haversine calls) only on the `Offline` tab (`selectedTab == 1`) and `enrichedPois` only on the `POIs` tab (`selectedTab == 2`), quantized to ~50 m movement steps.
-  - Precompute cumulative `suffixDistanceMeters[]` and `suffixAscentMeters[]` once when loading a planned GPX route so `calculateRemainingRouteStats(...)` avoids repeated Haversine loops.
+- [x] **8. Lazy overlay computations & precomputed GPX suffix stats** (`MapScreen.kt`, `TrackingManager.kt`):
+  - Compute `nearbyRegions` (476 Haversine calls) only on the `Offline` tab (`selectedTab == 1`) and `enrichedPois` only on the `POIs` tab (`selectedTab == 2`), quantized to ~50 m movement buckets (`quantizeCoordBucket`).
+  - Precompute cumulative `plannedSuffixDistanceMeters[]` and `plannedSuffixAscentMeters[]` once when loading a planned GPX route so `calculateRemainingRouteStats(...)` uses fast planar nearest-vertex scan + `O(1)` lookup.
 
 ### P3 – Lower Priority (Long-Trek Polish, Local Socket Defense & Small Watch UX)
-- [ ] **9. Live track polyline update throttling & zero-allocation formatting** (`MapLibreMapView.kt`, `ContourTileManager.kt`, `GpxExporter.kt`):
-  - Throttle MapLibre `TRACK_LINE_SOURCE_ID` updates / simplify displayed trace for multi-hour 10k+ point hikes; replace `String.format` inside hot loops (`interpCoord`, `buildGpxXml`) with direct `StringBuilder` formatting.
-- [ ] **10. Localhost style server hardening** (`OfflineRegionHelper.kt`):
-  - Wrap `client` sockets in `.use {}` and cap header line count/length in `OffGridLocalStyleServer` (`127.0.0.1`).
-- [ ] **11. Compact 40 mm watch responsiveness & native debug symbols** (`MapScreen.kt`, `app/build.gradle.kts`):
-  - Switch overlay `LazyColumn` to Wear OS `ScalingLazyColumn` + compact spacing when `screenWidthDp <= 205`.
-  - Add `ndk { debugSymbolLevel = "SYMBOL_TABLE" }` in `release` buildType to include native MapLibre symbol tables and clear the Google Play Console warning.
+- [x] **9. Live track polyline update throttling & zero-allocation formatting** (`MapLibreMapView.kt`, `ContourTileManager.kt`, `GpxExporter.kt`):
+  - Added debounced `2.5 s` throttling + uniform decimation (`downsampleTrackForDisplay`, max 600 vertices preserving endpoints) on `TRACK_LINE_SOURCE_ID` for 10k+ point hikes; replaced `String.format` inside hot loops (`interpCoord`, `buildGpxXml`) with direct `StringBuilder` helpers.
+- [x] **10. Localhost style server hardening** (`OfflineRegionHelper.kt`):
+  - Wrapped `client` sockets in `.use {}` and capped header line count (`64`) and line byte length (`4096`) in `OffGridLocalStyleServer` (`127.0.0.1`).
+- [x] **11. Compact 40 mm watch responsiveness & native debug symbols** (`MapScreen.kt`, `app/build.gradle.kts`):
+  - Switched overlay `LazyColumn` to Wear OS `ScalingLazyColumn` with compact padding & spacing when `screenWidthDp <= 205`.
+  - Added `ndk { debugSymbolLevel = "SYMBOL_TABLE" }` in `release` buildType to include native MapLibre symbol tables and clear the Google Play Console warning.

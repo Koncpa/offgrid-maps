@@ -290,6 +290,30 @@ object OfflineRegionHelper {
         }
     """.trimIndent()
 
+    private const val MAX_LOCAL_HEADER_LINES = 64
+    private const val MAX_LOCAL_HEADER_LINE_BYTES = 4096
+
+    internal fun readBoundedHeaderLine(input: InputStream, maxBytes: Int = MAX_LOCAL_HEADER_LINE_BYTES): String? {
+        val buf = ByteArrayOutputStream(128)
+        var count = 0
+        while (true) {
+            val b = input.read()
+            if (b == -1) {
+                return if (count == 0) null else buf.toString(StandardCharsets.US_ASCII.name())
+            }
+            if (b == '\n'.code) {
+                break
+            }
+            if (b != '\r'.code) {
+                if (++count > maxBytes) {
+                    throw IllegalArgumentException("Local HTTP header line exceeded $maxBytes bytes")
+                }
+                buf.write(b)
+            }
+        }
+        return buf.toString(StandardCharsets.US_ASCII.name())
+    }
+
     @Synchronized
     internal fun ensureLocalStyleServerUrl(): String {
         if (localStyleServerPort > 0) {
@@ -302,25 +326,29 @@ object OfflineRegionHelper {
         thread(name = "OffGridLocalStyleServer", isDaemon = true) {
             while (!serverSocket.isClosed) {
                 try {
-                    val client = serverSocket.accept()
-                    client.soTimeout = 3000
-                    val reader = BufferedReader(InputStreamReader(client.getInputStream()))
-                    while (true) {
-                        val line = reader.readLine()
-                        if (line == null || line.isEmpty()) break
-                    }
-                    val header = buildString {
-                        append("HTTP/1.1 200 OK\r\n")
-                        append("Content-Type: application/json; charset=utf-8\r\n")
-                        append("Content-Length: ${bodyBytes.size}\r\n")
-                        append("Connection: close\r\n\r\n")
-                    }.toByteArray(StandardCharsets.UTF_8)
+                    serverSocket.accept().use { client ->
+                        client.soTimeout = 3000
+                        val input = client.getInputStream()
+                        var linesRead = 0
+                        while (true) {
+                            val line = readBoundedHeaderLine(input)
+                            if (line == null || line.isEmpty()) break
+                            if (++linesRead > MAX_LOCAL_HEADER_LINES) {
+                                throw IllegalArgumentException("Too many local HTTP header lines")
+                            }
+                        }
+                        val header = buildString {
+                            append("HTTP/1.1 200 OK\r\n")
+                            append("Content-Type: application/json; charset=utf-8\r\n")
+                            append("Content-Length: ${bodyBytes.size}\r\n")
+                            append("Connection: close\r\n\r\n")
+                        }.toByteArray(StandardCharsets.UTF_8)
 
-                    val out = client.getOutputStream()
-                    out.write(header)
-                    out.write(bodyBytes)
-                    out.flush()
-                    client.close()
+                        val out = client.getOutputStream()
+                        out.write(header)
+                        out.write(bodyBytes)
+                        out.flush()
+                    }
                 } catch (_: Exception) {
                 }
             }
@@ -594,12 +622,20 @@ object OfflineRegionHelper {
         override fun close() {}
     }
 
+    /** Hard cap (64 MB) on decompressed feature arrays to defend against GZIP decompression bombs. */
+    internal const val MAX_DECOMPRESSED_FEATURE_BYTES = 64L * 1024L * 1024L
+
     /**
      * Streams a `.geojson.gz` FeatureCollection directly to [targetFile] extracting only the inner
      * elements of `"features":[...]`, using ~48 KB of memory instead of buffering whole Strings on the heap.
      */
-    internal fun streamFeatureArrayFromGzip(gzippedStream: InputStream, targetFile: File): Boolean {
+    internal fun streamFeatureArrayFromGzip(
+        gzippedStream: InputStream,
+        targetFile: File,
+        maxDecompressedBytes: Long = MAX_DECOMPRESSED_FEATURE_BYTES
+    ): Boolean {
         return try {
+            var totalDecompressed = 0L
             GZIPInputStream(NonClosingInputStream(gzippedStream), 16 * 1024).use { gzis ->
                 val marker = "\"features\":[".toByteArray(StandardCharsets.US_ASCII)
                 val header = ByteArrayOutputStream(512)
@@ -608,6 +644,11 @@ object OfflineRegionHelper {
                 while (header.size() < 8192) {
                     val n = gzis.read(probe)
                     if (n < 0) break
+                    totalDecompressed += n
+                    if (totalDecompressed > maxDecompressedBytes) {
+                        targetFile.delete()
+                        return false
+                    }
                     header.write(probe, 0, n)
                     val cur = header.toByteArray()
                     val idx = indexOfBytes(cur, marker)
@@ -695,6 +736,10 @@ object OfflineRegionHelper {
                     while (true) {
                         val n = gzis.read(buf)
                         if (n < 0) break
+                        totalDecompressed += n
+                        if (totalDecompressed > maxDecompressedBytes) {
+                            throw IllegalStateException("Decompressed GeoJSON exceeded $maxDecompressedBytes bytes")
+                        }
                         if (n > 0) pushChunk(buf, 0, n)
                     }
 
@@ -719,6 +764,7 @@ object OfflineRegionHelper {
             }
             true
         } catch (_: Exception) {
+            targetFile.delete()
             false
         }
     }
@@ -770,11 +816,52 @@ object OfflineRegionHelper {
         return ZipExtractResult(trailsOk, poisOk, contoursOk)
     }
 
+    private val PRESET_ID_REGEX = Regex("^[a-z0-9_-]{1,64}$")
+    private val SAFE_URL_SEGMENT_REGEX = Regex("^[A-Za-z0-9._-]{1,128}$")
+
+    internal fun isValidPresetId(id: String): Boolean = PRESET_ID_REGEX.matches(id)
+
+    internal fun resolveSafePackageDir(baseDir: File, presetId: String): File? {
+        if (!isValidPresetId(presetId)) return null
+        return try {
+            val baseCanonical = baseDir.canonicalPath
+            val target = File(baseDir, presetId)
+            val targetCanonical = target.canonicalPath
+            val prefix = if (baseCanonical.endsWith(File.separator)) baseCanonical else baseCanonical + File.separator
+            if (targetCanonical.startsWith(prefix)) target else null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    internal fun isAllowedCatalogBaseUrl(rawUrl: String): Boolean {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isEmpty()) return false
+        return try {
+            val parsed = URL(trimmed)
+            if (!parsed.protocol.equals("https", ignoreCase = true)) return false
+            if (!parsed.userInfo.isNullOrEmpty()) return false
+            val host = parsed.host.lowercase(Locale.US)
+            if (host.isBlank()) return false
+            host == "github.com" ||
+                host == "raw.githubusercontent.com" ||
+                host == "objects.githubusercontent.com" ||
+                host == "appmanufacture.dev" ||
+                (host.endsWith(".workers.dev") && host.length > ".workers.dev".length) ||
+                (host.endsWith(".r2.dev") && host.length > ".r2.dev".length) ||
+                (host.endsWith(".appmanufacture.dev") && host.length > ".appmanufacture.dev".length)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     internal fun resolveCdnZipUrl(preset: OfflinePresetRegion, defaultCdnBaseUrl: String): String? {
         val base = (preset.releaseBaseUrl ?: defaultCdnBaseUrl).trim().trimEnd('/')
         val tag = preset.releaseTag?.takeIf { it.isNotBlank() } ?: return null
-        if (base.isBlank()) return null
+        if (!isAllowedCatalogBaseUrl(base)) return null
+        if (!SAFE_URL_SEGMENT_REGEX.matches(tag) || tag.contains("..")) return null
         val asset = preset.assetName?.takeIf { it.isNotBlank() } ?: "${preset.id}.zip"
+        if (!SAFE_URL_SEGMENT_REGEX.matches(asset) || asset.contains("..")) return null
         return "$base/releases/$tag/$asset"
     }
 
@@ -784,7 +871,7 @@ object OfflineRegionHelper {
             val rootReleaseBase = root.optString("releaseBaseUrl", "")
                 .trim()
                 .trimEnd('/')
-                .takeIf { it.isNotBlank() }
+                .takeIf { it.isNotBlank() && isAllowedCatalogBaseUrl(it) }
             if (rootReleaseBase != null) {
                 activeCatalogReleaseBaseUrl = rootReleaseBase
             }
@@ -800,10 +887,11 @@ object OfflineRegionHelper {
                 for (j in 0 until regions.length()) {
                     val reg = regions.getJSONObject(j)
                     val id = reg.getString("id")
+                    if (!isValidPresetId(id)) continue
                     val regionReleaseBase = reg.optString("releaseBaseUrl", "")
                         .trim()
                         .trimEnd('/')
-                        .takeIf { it.isNotBlank() }
+                        .takeIf { it.isNotBlank() && isAllowedCatalogBaseUrl(it) }
                         ?: rootReleaseBase
                     result.add(
                         OfflinePresetRegion(
@@ -872,6 +960,7 @@ object OfflineRegionHelper {
         context: Context,
         preset: OfflinePresetRegion
     ) {
+        if (!isValidPresetId(preset.id)) return
         val appContext = context.applicationContext
         var startNow = false
         synchronized(downloadLock) {
@@ -902,8 +991,12 @@ object OfflineRegionHelper {
         acquireDownloadWifiAndWakeLocks(appContext)
         thread(name = "OffGridGithubPkg_${preset.id}", isDaemon = true) {
             try {
-                val pkgDir = File(appContext.filesDir, "$PACKAGES_DIR/${preset.id}").apply {
+                val baseDir = File(appContext.filesDir, PACKAGES_DIR).apply { if (!exists()) mkdirs() }
+                val pkgDir = resolveSafePackageDir(baseDir, preset.id)?.apply {
                     if (!exists()) mkdirs()
+                } ?: run {
+                    _downloadError.value = "Invalid region package id"
+                    return@thread
                 }
                 val zipResult = downloadReleaseZipPackage(appContext, pkgDir, preset)
                 val trailsOk: Boolean

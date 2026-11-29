@@ -327,17 +327,27 @@ fun MapLibreMapView(
         }
     }
 
-    // Update recorded track polyline (repaints only when screen is visible)
+    // Update recorded track polyline (repaints only when screen is visible; debounced & decimated on long hikes)
+    var lastTrackRenderMs by remember { mutableLongStateOf(0L) }
+    var lastTrackRenderSize by remember { mutableIntStateOf(0) }
     LaunchedEffect(trackPoints, isStyleLoaded, isScreenVisible) {
         if (isStyleLoaded && isScreenVisible) {
+            val nowMs = System.currentTimeMillis()
+            val isResetOrShort = trackPoints.size < 20 || trackPoints.size < lastTrackRenderSize
+            if (!isResetOrShort && (nowMs - lastTrackRenderMs) < TRACK_POLYLINE_MIN_REDRAW_MS) {
+                delay(TRACK_POLYLINE_MIN_REDRAW_MS - (nowMs - lastTrackRenderMs))
+            }
             mapInstance?.style?.getSourceAs<GeoJsonSource>(TRACK_LINE_SOURCE_ID)?.let { source ->
                 if (trackPoints.size >= 2) {
-                    val coords = trackPoints.map { Point.fromLngLat(it.longitude, it.latitude) }
+                    val displayPts = downsampleTrackForDisplay(trackPoints)
+                    val coords = displayPts.map { Point.fromLngLat(it.longitude, it.latitude) }
                     val feature = Feature.fromGeometry(LineString.fromLngLats(coords))
                     source.setGeoJson(FeatureCollection.fromFeature(feature))
                 } else {
                     source.setGeoJson(FeatureCollection.fromFeatures(emptyArray()))
                 }
+                lastTrackRenderMs = System.currentTimeMillis()
+                lastTrackRenderSize = trackPoints.size
                 mapInstance?.triggerRepaint()
                 delay(60L)
                 mapInstance?.triggerRepaint()
@@ -571,4 +581,26 @@ private fun RememberMapLibreInit(context: android.content.Context) {
             runPackDatabaseAutomatically(false)
         }
     }
+}
+
+internal const val TRACK_POLYLINE_MIN_REDRAW_MS = 2500L
+internal const val MAX_RENDERED_TRACK_POINTS = 600
+
+/**
+ * Downsamples long recorded tracks (> [maxPoints]) uniformly for MapLibre display while always
+ * preserving the start and latest GPS point, bounding C++ `geojson-vt` tessellation cost on 10k+ pt treks.
+ */
+internal fun downsampleTrackForDisplay(
+    points: List<TrackPoint>,
+    maxPoints: Int = MAX_RENDERED_TRACK_POINTS
+): List<TrackPoint> {
+    if (points.size <= maxPoints || maxPoints < 2) return points
+    val result = ArrayList<TrackPoint>(maxPoints)
+    val lastIdx = points.size - 1
+    val step = lastIdx.toDouble() / (maxPoints - 1).toDouble()
+    for (i in 0 until maxPoints - 1) {
+        result.add(points[(i * step).toInt()])
+    }
+    result.add(points[lastIdx])
+    return result
 }

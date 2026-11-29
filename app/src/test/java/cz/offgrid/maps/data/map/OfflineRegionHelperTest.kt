@@ -420,4 +420,112 @@ class OfflineRegionHelperTest {
             tempDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun securityHardening_rejectsPathTraversalUntrustedUrlsGzipBombsAndOversizedHeaders() {
+        val tempDir = Files.createTempDirectory("offgrid_sec_test").toFile()
+        try {
+            // 1. Preset ID & canonical path confinement
+            assertTrue(OfflineRegionHelper.isValidPresetId("cz_jihomoravsky-1"))
+            assertEquals(false, OfflineRegionHelper.isValidPresetId("../tracks"))
+            assertEquals(false, OfflineRegionHelper.isValidPresetId("a/b"))
+            assertEquals(false, OfflineRegionHelper.isValidPresetId("UPPER"))
+            assertEquals(false, OfflineRegionHelper.isValidPresetId(""))
+            assertNull(OfflineRegionHelper.resolveSafePackageDir(tempDir, "../escape"))
+            assertNotNull(OfflineRegionHelper.resolveSafePackageDir(tempDir, "at_tirol"))
+
+            // 2. HTTPS + allowlisted host enforcement for catalog releaseBaseUrl
+            assertTrue(OfflineRegionHelper.isAllowedCatalogBaseUrl("https://offgrid-maps-cdn.appmanufacture-dev.workers.dev"))
+            assertTrue(OfflineRegionHelper.isAllowedCatalogBaseUrl("https://pub-123.r2.dev"))
+            assertTrue(OfflineRegionHelper.isAllowedCatalogBaseUrl("https://maps.appmanufacture.dev"))
+            assertTrue(OfflineRegionHelper.isAllowedCatalogBaseUrl("https://github.com/Koncpa/offgrid-maps-data"))
+            assertEquals(false, OfflineRegionHelper.isAllowedCatalogBaseUrl("http://offgrid-maps-cdn.appmanufacture-dev.workers.dev"))
+            assertEquals(false, OfflineRegionHelper.isAllowedCatalogBaseUrl("https://evil.example.com"))
+            assertEquals(false, OfflineRegionHelper.isAllowedCatalogBaseUrl("https://attacker@github.com/repo"))
+
+            // Catalog JSON with malicious preset id & untrusted releaseBaseUrl must drop bad entries/URLs
+            val hostileCatalog = """
+                {
+                  "releaseBaseUrl": "https://evil.example.com",
+                  "countries": [{
+                    "countryCode": "CZ",
+                    "countryName": "Czechia",
+                    "regions": [
+                      {"id": "../tracks", "title": "Escape", "centerLat": 49.0, "centerLon": 16.0},
+                      {"id": "valid_region", "title": "Valid", "centerLat": 49.0, "centerLon": 16.0, "releaseTag": "world-eu", "releaseBaseUrl": "http://insecure.workers.dev"}
+                    ]
+                  }]
+                }
+            """.trimIndent()
+            val parsed = OfflineRegionHelper.parseCatalogJson(hostileCatalog)!!
+            assertEquals(1, parsed.size)
+            assertEquals("valid_region", parsed[0].id)
+            assertNull("Untrusted releaseBaseUrl must be dropped", parsed[0].releaseBaseUrl)
+
+            // resolveCdnZipUrl rejects path traversal in tag/asset and untrusted hosts
+            assertNull(
+                OfflineRegionHelper.resolveCdnZipUrl(
+                    parsed[0].copy(releaseTag = "../etc"),
+                    "https://offgrid-maps-cdn.appmanufacture-dev.workers.dev"
+                )
+            )
+            assertNull(
+                OfflineRegionHelper.resolveCdnZipUrl(
+                    parsed[0].copy(assetName = "../../evil.zip"),
+                    "https://offgrid-maps-cdn.appmanufacture-dev.workers.dev"
+                )
+            )
+            assertNull(
+                OfflineRegionHelper.resolveCdnZipUrl(
+                    parsed[0],
+                    "https://evil.example.com"
+                )
+            )
+
+            // 3. GZIP decompression bomb guard in streamFeatureArrayFromGzip
+            val oversizedJson = """{"type":"FeatureCollection","features":[""" + "\"x\",".repeat(500) + "\"x\"]}"
+            val bombGz = ByteArrayOutputStream().use { baos ->
+                GZIPOutputStream(baos).use { it.write(oversizedJson.toByteArray(Charsets.UTF_8)) }
+                baos.toByteArray()
+            }
+            val bombOut = File(tempDir, "bomb.features")
+            val ok = OfflineRegionHelper.streamFeatureArrayFromGzip(
+                ByteArrayInputStream(bombGz),
+                bombOut,
+                maxDecompressedBytes = 512L
+            )
+            assertEquals("GZIP exceeding decompressed cap must fail safely", false, ok)
+            assertEquals("Partial output file must be deleted when GZIP cap trips", false, bombOut.exists())
+
+            // 4. ContourTileManager strict integer z/x/y validation & GZIP bomb guard
+            val hostileContours = listOf(
+                "12/../../evil\t{\"type\":\"Feature\"}",
+                "12/-1/100\t{\"type\":\"Feature\"}",
+                "12/99999/100\t{\"type\":\"Feature\"}",
+                "99/0/0\t{\"type\":\"Feature\"}",
+                "12/2236/1393\t{\"type\":\"Feature\",\"properties\":{\"ele\":400}}"
+            ).joinToString("\n")
+            val contoursGz = ByteArrayOutputStream().use { baos ->
+                GZIPOutputStream(baos).use { it.write(hostileContours.toByteArray(Charsets.UTF_8)) }
+                baos.toByteArray()
+            }
+            val contourDir = File(tempDir, "contours")
+            assertEquals(1, ContourTileManager.importTilePackageToDir(contourDir, ByteArrayInputStream(contoursGz)))
+            assertEquals(0, ContourTileManager.importTilePackageToDir(contourDir, ByteArrayInputStream(contoursGz), maxDecompressedBytes = 16L))
+
+            // 5. Bounded localhost HTTP header reader rejects oversized lines
+            var threw = false
+            try {
+                OfflineRegionHelper.readBoundedHeaderLine(
+                    ByteArrayInputStream(("X-Long: " + "A".repeat(200) + "\r\n").toByteArray()),
+                    maxBytes = 64
+                )
+            } catch (_: IllegalArgumentException) {
+                threw = true
+            }
+            assertTrue("Oversized local HTTP header line must throw", threw)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
 }

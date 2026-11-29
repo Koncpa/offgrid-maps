@@ -118,4 +118,13 @@ class ContourTileManagerTest {
         val flat = FloatArray(w * h) { 355f }
         assertEquals("", ContourTileManager.generateContoursFromElevationGrid(12, 2233, 1404, w, h, flat))
     }
+
+    @Test
+    fun appendFixed5Decimals_formatsPositiveNegativeAndLeadingZerosAccurately() {
+        fun fmt(v: Double): String = StringBuilder().also { ContourTileManager.appendFixed5Decimals(it, v) }.toString()
+        assertEquals("16.33530", fmt(16.3353))
+        assertEquals("49.00005", fmt(49.00005))
+        assertEquals("-104.99012", fmt(-104.99012))
+        assertEquals("0.00000", fmt(-0.000001))
+    }
 }

@@ -200,5 +200,75 @@ class GpxExporterTest {
         // Empty track save returns null safely
         assertNull(GpxExporter.saveTrackToGpx(context, emptyList()))
     }
+
+    @Test
+    fun importGpxFromUri_enforcesSizeCapAndAvoidsOverwritingExistingTracks() {
+        val cacheDir = context.cacheDir
+        val smallXml = """<gpx version="1.1"><trk><trkseg><trkpt lat="49.12" lon="16.33"><ele>320.0</ele></trkpt></trkseg></trk></gpx>"""
+        val srcFile = File(cacheDir, "palava_loop.gpx").apply { writeText(smallXml) }
+
+        // Exceeding maxBytes must be rejected cleanly
+        assertNull(
+            "Oversized GPX exceeding maxBytes cap must be rejected",
+            GpxExporter.importGpxFromUri(context, Uri.fromFile(srcFile), maxBytes = 64L)
+        )
+
+        // First import saves palava_loop.gpx; second import must save palava_loop_2.gpx without overwriting
+        val first = GpxExporter.importGpxFromUri(context, Uri.fromFile(srcFile))
+        assertNotNull(first)
+        assertEquals("palava_loop.gpx", first!!.name)
+
+        val secondXml = """<gpx version="1.1"><trk><trkseg><trkpt lat="50.00" lon="15.00"><ele>500.0</ele></trkpt></trkseg></trk></gpx>"""
+        srcFile.writeText(secondXml)
+        val second = GpxExporter.importGpxFromUri(context, Uri.fromFile(srcFile))
+        assertNotNull(second)
+        assertEquals("palava_loop_2.gpx", second!!.name)
+        assertEquals("First saved file must remain untouched", 49.12, GpxExporter.parseGpxFile(first).first().latitude, 0.001)
+        assertEquals("Second imported file must hold new route", 50.00, GpxExporter.parseGpxFile(second).first().latitude, 0.001)
+    }
+
+    @Test
+    fun parseGpxContent_isXxeSafeRejectsInvalidBoundsAndResistsMalformedBacktrackingInput() {
+        // 1. XXE / DOCTYPE payload must be rejected outright without expanding external entities
+        val xxePayload = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <!DOCTYPE gpx [<!ENTITY xxe SYSTEM "file:///etc/passwd">]>
+            <gpx version="1.1"><trk><trkseg>
+              <trkpt lat="49.12" lon="16.33"><ele>&xxe;</ele></trkpt>
+            </trkseg></trk></gpx>
+        """.trimIndent()
+        assertTrue("DOCTYPE/XXE XML payload must be rejected cleanly", GpxExporter.parseGpxContent(xxePayload).isEmpty())
+
+        // 2. Out-of-range coordinates (lat > 90 / lon > 180) must be filtered while keeping valid points
+        val boundsPayload = """
+            <gpx version="1.1"><trk><trkseg>
+              <trkpt lat="49.12" lon="16.33"><ele>320.5</ele></trkpt>
+              <trkpt lat="95.0" lon="16.33"/>
+              <trkpt lat="49.13" lon="190.0"/>
+            </trkseg></trk></gpx>
+        """.trimIndent()
+        val parsed = GpxExporter.parseGpxContent(boundsPayload)
+        assertEquals("Only valid coordinate point should survive; out-of-range lat/lon rejected", 1, parsed.size)
+        assertEquals(320.5, parsed[0].altitudeMeters!!, 0.01)
+
+        // 2. Malformed unclosed <trkpt> spam (ReDoS pattern for backtracking regexes) must finish quickly
+        val redosSpam = "<gpx><trk><trkseg>" + "<trkpt lat=\"49.1\" lon=\"16.3\">".repeat(2000)
+        val t0 = System.nanoTime()
+        val spamResult = GpxExporter.parseGpxContent(redosSpam)
+        val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
+        assertTrue("Streaming parser must handle malformed spam in < 500 ms (took ${elapsedMs}ms)", elapsedMs < 500L)
+        assertTrue(spamResult.isEmpty())
+
+        // 3. Zero-allocation fixed-1-decimal formatter verification
+        val sb = StringBuilder()
+        GpxExporter.appendFixed1Decimal(sb, 1420.54)
+        assertEquals("1420.5", sb.toString())
+        sb.setLength(0)
+        GpxExporter.appendFixed1Decimal(sb, -12.36)
+        assertEquals("-12.4", sb.toString())
+        sb.setLength(0)
+        GpxExporter.appendFixed1Decimal(sb, -0.02)
+        assertEquals("0.0", sb.toString())
+    }
 }
 

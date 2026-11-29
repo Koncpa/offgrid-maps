@@ -450,4 +450,26 @@ class TrackingManagerTest {
         assertEquals("W", cz.offgrid.maps.presentation.ui.formatCompassCardinal(270f))
         assertEquals("NW", cz.offgrid.maps.presentation.ui.formatCompassCardinal(315f))
     }
+
+    @Test
+    fun downsampleTrackForDisplay_preservesEndpointsAndCapsLargeHikes() {
+        val shortTrack = List(50) { i -> TrackPoint(49.0 + i * 0.0001, 16.0) }
+        assertEquals(50, cz.offgrid.maps.presentation.ui.map.downsampleTrackForDisplay(shortTrack, maxPoints = 600).size)
+
+        val longTrack = List(10_000) { i -> TrackPoint(49.0 + i * 0.00001, 16.0 + i * 0.00001) }
+        val decimated = cz.offgrid.maps.presentation.ui.map.downsampleTrackForDisplay(longTrack, maxPoints = 600)
+        assertEquals(600, decimated.size)
+        assertEquals("Start point must always be preserved", longTrack.first(), decimated.first())
+        assertEquals("Latest GPS point must always be preserved", longTrack.last(), decimated.last())
+    }
+
+    @Test
+    fun quantizeCoordBucket_groupsJitterWithin50MetersAndAdvancesOnMovement() {
+        val a = cz.offgrid.maps.presentation.ui.quantizeCoordBucket(49.12460, 16.33530)
+        val jitter = cz.offgrid.maps.presentation.ui.quantizeCoordBucket(49.12465, 16.33535)
+        val moved100m = cz.offgrid.maps.presentation.ui.quantizeCoordBucket(49.12560, 16.33530)
+
+        assertEquals("Tiny ~7 m GPS jitter must stay in the same quantization bucket", a, jitter)
+        assertTrue("Moving ~110 m must advance to a new bucket", a != moved100m)
+    }
 }

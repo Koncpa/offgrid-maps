@@ -177,20 +177,67 @@ object ContourTileManager {
         return importTilePackageToDir(tilesDir, gzipStream)
     }
 
-    internal fun importTilePackageToDir(tilesDir: File, gzipStream: InputStream): Int {
+    internal const val MAX_CONTOUR_PACKAGE_BYTES = 64L * 1024L * 1024L
+
+    private class BoundedInputStream(
+        private val delegate: InputStream,
+        private val maxBytes: Long
+    ) : InputStream() {
+        private var bytesRead = 0L
+
+        override fun read(): Int {
+            val b = delegate.read()
+            if (b >= 0 && ++bytesRead > maxBytes) {
+                throw IllegalStateException("Decompressed contour package exceeded $maxBytes bytes")
+            }
+            return b
+        }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            val n = delegate.read(b, off, len)
+            if (n > 0) {
+                bytesRead += n
+                if (bytesRead > maxBytes) {
+                    throw IllegalStateException("Decompressed contour package exceeded $maxBytes bytes")
+                }
+            }
+            return n
+        }
+
+        override fun close() = delegate.close()
+    }
+
+    internal fun importTilePackageToDir(
+        tilesDir: File,
+        gzipStream: InputStream,
+        maxDecompressedBytes: Long = MAX_CONTOUR_PACKAGE_BYTES
+    ): Int {
         if (!tilesDir.exists()) tilesDir.mkdirs()
         var imported = 0
-        GZIPInputStream(gzipStream).bufferedReader().useLines { lines ->
-            for (line in lines) {
-                val tab = line.indexOf('\t')
-                if (tab <= 0) continue
-                val parts = line.substring(0, tab).split('/')
-                if (parts.size != 3) continue
-                val key = "${parts[0]}_${parts[1]}_${parts[2]}"
-                File(tilesDir, "tile_$key.features").writeText(line.substring(tab + 1))
-                memoryTileCache.remove(key)
-                imported++
-            }
+        try {
+            BoundedInputStream(GZIPInputStream(gzipStream), maxDecompressedBytes)
+                .bufferedReader(Charsets.UTF_8)
+                .useLines { lines ->
+                    for (line in lines) {
+                        val tab = line.indexOf('\t')
+                        if (tab <= 0) continue
+                        val parts = line.substring(0, tab).split('/')
+                        if (parts.size != 3) continue
+                        val z = parts[0].toIntOrNull() ?: continue
+                        val x = parts[1].toIntOrNull() ?: continue
+                        val y = parts[2].toIntOrNull() ?: continue
+                        if (z !in 0..22) continue
+                        val maxCoord = (1 shl z) - 1
+                        if (x !in 0..maxCoord || y !in 0..maxCoord) continue
+
+                        val key = "${z}_${x}_${y}"
+                        File(tilesDir, "tile_$key.features").writeText(line.substring(tab + 1))
+                        memoryTileCache.remove(key)
+                        imported++
+                    }
+                }
+        } catch (_: IllegalStateException) {
+            // Decompressed byte cap exceeded (GZIP bomb guard) — abort safely
         }
         lastViewportKey = "" // Force the next camera idle to reload tiles from disk
         return imported
@@ -390,7 +437,27 @@ object ContourTileManager {
         val lon = (tx + px / 256.0) / n * 360.0 - 180.0
         val latRad = atan(sinh(PI * (1.0 - 2.0 * (ty + py / 256.0) / n)))
         val lat = Math.toDegrees(latRad)
-        return "[%.5f,%.5f]".format(Locale.US, lon, lat)
+        return StringBuilder(24).apply {
+            append('[')
+            appendFixed5Decimals(this, lon)
+            append(',')
+            appendFixed5Decimals(this, lat)
+            append(']')
+        }.toString()
+    }
+
+    internal fun appendFixed5Decimals(sb: StringBuilder, value: Double) {
+        val scaled = kotlin.math.round(value * 100_000.0).toLong()
+        if (scaled < 0L) sb.append('-')
+        val absScaled = abs(scaled)
+        sb.append(absScaled / 100_000L)
+        sb.append('.')
+        val frac = absScaled % 100_000L
+        if (frac < 10_000L) sb.append('0')
+        if (frac < 1_000L) sb.append('0')
+        if (frac < 100L) sb.append('0')
+        if (frac < 10L) sb.append('0')
+        sb.append(frac)
     }
 
     internal fun lonToTileXDouble(lon: Double, z: Int): Double {

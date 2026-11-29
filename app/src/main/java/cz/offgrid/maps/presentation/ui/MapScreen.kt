@@ -14,8 +14,6 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.*
@@ -25,6 +23,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.platform.LocalView
@@ -35,6 +34,11 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.wear.compose.foundation.lazy.AutoCenteringParams
+import androidx.wear.compose.foundation.lazy.ScalingLazyColumn
+import androidx.wear.compose.foundation.lazy.ScalingLazyListAnchorType
+import androidx.wear.compose.foundation.lazy.items
+import androidx.wear.compose.foundation.lazy.rememberScalingLazyListState
 import androidx.wear.compose.material.*
 import cz.offgrid.maps.data.map.MapFileManager
 import cz.offgrid.maps.data.map.OfflinePresetRegion
@@ -861,17 +865,22 @@ private fun GpxRoutePickerOverlay(
             .entries
             .sortedBy { it.key }
     }
-    val nearbyRegions = remember(catalogRegions, savedByTitle, currentLat, currentLon) {
-        catalogRegions
-            .filter { it.title !in savedByTitle }
-            .map { preset ->
-                val distKm = (TrackingManager.calculateDistanceMeters(
-                    currentLat, currentLon, preset.centerLat, preset.centerLon
-                ) / 1000.0).roundToInt()
-                preset to distKm
-            }
-            .sortedBy { it.second }
-            .take(2)
+    val (qLat, qLon) = quantizeCoordBucket(currentLat, currentLon)
+    val nearbyRegions = remember(selectedTab, catalogRegions, savedByTitle, qLat, qLon) {
+        if (selectedTab != 1) {
+            emptyList()
+        } else {
+            catalogRegions
+                .filter { it.title !in savedByTitle }
+                .map { preset ->
+                    val distKm = (TrackingManager.calculateDistanceMeters(
+                        currentLat, currentLon, preset.centerLat, preset.centerLon
+                    ) / 1000.0).roundToInt()
+                    preset to distKm
+                }
+                .sortedBy { it.second }
+                .take(2)
+        }
     }
     val continentOrder = listOf(
         "Europe",
@@ -886,24 +895,28 @@ private fun GpxRoutePickerOverlay(
         continentOrder.mapNotNull { cont -> grouped[cont]?.let { cont to it } }
     }
 
-    val remainingRouteStats = remember(activeRouteName, currentLat, currentLon) {
-        if (activeRouteName != null) {
+    val remainingRouteStats = remember(selectedTab, activeRouteName, qLat, qLon) {
+        if (selectedTab == 0 && activeRouteName != null) {
             TrackingManager.calculateRemainingRouteStats(currentLat, currentLon)
         } else {
             null
         }
     }
 
-    val enrichedPois = remember(activePois, currentLat, currentLon) {
-        activePois.map { poi ->
-            val distM = TrackingManager.calculateDistanceMeters(
-                currentLat, currentLon, poi.lat, poi.lon
-            )
-            val bearing = TrackingManager.calculateBearingDegrees(
-                currentLat, currentLon, poi.lat, poi.lon
-            )
-            Triple(poi, distM, formatCompassCardinal(bearing))
-        }.sortedBy { it.second }
+    val enrichedPois = remember(selectedTab, activePois, qLat, qLon) {
+        if (selectedTab != 2) {
+            emptyList()
+        } else {
+            activePois.map { poi ->
+                val distM = TrackingManager.calculateDistanceMeters(
+                    currentLat, currentLon, poi.lat, poi.lon
+                )
+                val bearing = TrackingManager.calculateBearingDegrees(
+                    currentLat, currentLon, poi.lat, poi.lon
+                )
+                Triple(poi, distM, formatCompassCardinal(bearing))
+            }.sortedBy { it.second }
+        }
     }
     val nearestWater = remember(enrichedPois) {
         enrichedPois.filter { it.first.category == "water" }.take(4)
@@ -917,12 +930,16 @@ private fun GpxRoutePickerOverlay(
 
     val isDownloading = activeDownloadTitle != null || offlineStatus.startsWith("DL")
     val hasPinnedStatus = selectedTab == 1 && (isDownloading || !downloadError.isNullOrBlank())
+    val isCompactWatch = LocalConfiguration.current.screenWidthDp <= 205
+    val overlayHorizontalPadding = if (isCompactWatch) 12.dp else 20.dp
+    val overlayItemSpacing = if (isCompactWatch) 5.dp else 7.dp
+    val listState = rememberScalingLazyListState(initialCenterItemIndex = 0)
 
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(AmoledBlack.copy(alpha = 0.96f))
-            .padding(horizontal = 22.dp),
+            .padding(horizontal = overlayHorizontalPadding),
         contentAlignment = Alignment.Center
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
@@ -931,7 +948,12 @@ private fun GpxRoutePickerOverlay(
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(top = 26.dp, start = 16.dp, end = 16.dp, bottom = 4.dp)
+                        .padding(
+                            top = if (isCompactWatch) 20.dp else 26.dp,
+                            start = if (isCompactWatch) 8.dp else 16.dp,
+                            end = if (isCompactWatch) 8.dp else 16.dp,
+                            bottom = 4.dp
+                        )
                 ) {
                     if (isDownloading) {
                         Box(
@@ -982,10 +1004,16 @@ private fun GpxRoutePickerOverlay(
                 }
             }
 
-            LazyColumn(
+            ScalingLazyColumn(
+                state = listState,
+                anchorType = ScalingLazyListAnchorType.ItemStart,
+                autoCentering = AutoCenteringParams(itemIndex = 0),
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(7.dp),
-                contentPadding = PaddingValues(top = if (hasPinnedStatus) 4.dp else 32.dp, bottom = 40.dp),
+                verticalArrangement = Arrangement.spacedBy(overlayItemSpacing),
+                contentPadding = PaddingValues(
+                    top = if (hasPinnedStatus) 4.dp else if (isCompactWatch) 22.dp else 30.dp,
+                    bottom = if (isCompactWatch) 28.dp else 40.dp
+                ),
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
@@ -1870,6 +1898,16 @@ internal fun formatCompassCardinal(azimuthDeg: Float): String {
     val directions = arrayOf("N", "NE", "E", "SE", "S", "SW", "W", "NW")
     val index = ((azimuthDeg + 22.5f) / 45.0f).toInt() and 7
     return directions[index]
+}
+
+/**
+ * Quantizes coordinates into ~50 m grid buckets so overlay region/POI distance lists only recompute
+ * when the hiker actually moves noticeably rather than on every 1.5 s GPS micro-drift.
+ */
+internal fun quantizeCoordBucket(lat: Double, lon: Double): Pair<Int, Int> {
+    val qLat = (lat / 0.00045).roundToInt()
+    val qLon = (lon / 0.00065).roundToInt()
+    return qLat to qLon
 }
 
 private fun requiredRuntimePermissions(): Array<String> = buildList {
