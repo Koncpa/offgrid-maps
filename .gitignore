@@ -10,3 +10,4 @@ local.properties
 store-assets/
 .secrets*
 .env*
+.DS_Store

@@ -3,7 +3,42 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>OffGrid Maps — Offline Hiking Maps for Wear OS</title>
+  <title>OffGrid Maps — Offline Hiking Maps &amp; GPX Navigation for Wear OS</title>
+  <meta name="description" content="Standalone offline topo trail maps, 10 m / 50 m elevation contours, survival water &amp; shelter radar, and GPX tracking for Wear OS smartwatches (Galaxy Watch Ultra, Pixel Watch). Zero account, zero ads, AMOLED black battery efficiency." />
+  <meta name="keywords" content="Wear OS offline maps, Galaxy Watch Ultra hiking maps, Pixel Watch GPX, offline topo watch app, AMOLED hiking watch, standalone Wear OS navigation, KCT trail markers" />
+  <link rel="canonical" href="https://offgridmaps.pages.dev/" />
+
+  <meta property="og:type" content="website" />
+  <meta property="og:url" content="https://offgridmaps.pages.dev/" />
+  <meta property="og:title" content="OffGrid Maps — Offline Hiking Maps for Wear OS" />
+  <meta property="og:description" content="476 global offline hiking regions, 10 m / 50 m contours, survival water &amp; shelter radar, and standalone GPX tracking on your Wear OS watch. Free, no account, no ads." />
+  <meta name="twitter:card" content="summary" />
+  <meta name="twitter:title" content="OffGrid Maps — Offline Hiking Maps for Wear OS" />
+  <meta name="twitter:description" content="Standalone offline topo maps, contours &amp; GPX tracking for Galaxy Watch Ultra, Pixel Watch &amp; Wear OS 3+." />
+
+  <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "SoftwareApplication",
+      "name": "OffGrid Maps: Offline Hiking",
+      "operatingSystem": "Wear OS (Android 11+)",
+      "applicationCategory": "NavigationApplication",
+      "offers": {
+        "@type": "Offer",
+        "price": "0",
+        "priceCurrency": "USD"
+      },
+      "url": "https://offgridmaps.pages.dev/",
+      "downloadUrl": "https://play.google.com/store/apps/details?id=cz.offgrid.maps",
+      "installUrl": "https://play.google.com/store/apps/details?id=cz.offgrid.maps",
+      "publisher": {
+        "@type": "Organization",
+        "name": "AppManufacture"
+      },
+      "description": "Standalone offline hiking maps with marked trails, 10 m & 50 m elevation contours, survival water & shelter radar, barometric altimeter, and GPX track recording built for Wear OS smartwatches."
+    }
+  </script>
+
   <style>
     :root {
       --amoled-black: #000000;
@@ -11,6 +46,7 @@
       --surface-variant: #1e1e1e;
       --border: #2c2c28;
       --amber: #e07a00;
+      --amber-bright: #f59114;
       --lime: #00c814;
       --text-primary: #d8d8d0;
       --text-secondary: #a0a098;
@@ -24,16 +60,16 @@
       display: grid;
       place-items: center;
       min-height: 100vh;
-      padding: 1.5rem;
+      padding: 1.5rem 1rem 2.5rem;
       line-height: 1.6;
     }
     main {
-      max-width: 560px;
+      max-width: 640px;
       width: 100%;
       background: var(--dark-surface);
       border: 1px solid var(--border);
       border-radius: 24px;
-      padding: 2rem;
+      padding: 2rem 1.75rem;
       text-align: center;
     }
     .icon-wrap {
@@ -43,9 +79,22 @@
       border: 1px solid var(--border);
       margin-bottom: 0.85rem;
     }
-    svg { width: 76px; height: 76px; display: block; }
-    h1 { margin: 0 0 0.35rem; color: #ffffff; font-size: 1.7rem; }
-    .tagline { margin: 0 0 1.2rem; color: var(--text-secondary); font-size: 0.95rem; }
+    .watch-icon { width: 76px; height: 76px; display: block; }
+    h1 { margin: 0 0 0.35rem; color: #ffffff; font-size: 1.85rem; letter-spacing: -0.01em; }
+    .subtitle-badge {
+      display: inline-block;
+      margin: 0 0 0.9rem;
+      padding: 0.2rem 0.7rem;
+      border-radius: 999px;
+      background: rgba(0, 200, 20, 0.12);
+      border: 1px solid rgba(0, 200, 20, 0.35);
+      color: var(--lime);
+      font-size: 0.78rem;
+      font-weight: 700;
+      letter-spacing: 0.03em;
+      text-transform: uppercase;
+    }
+    .tagline { margin: 0 auto 1.2rem; max-width: 520px; color: var(--text-secondary); font-size: 0.97rem; }
     .trail-bar {
       display: grid;
       grid-template-columns: repeat(4, 1fr);
@@ -62,10 +111,21 @@
     .actions {
       display: grid;
       gap: 0.7rem;
-      margin-top: 1.25rem;
+      margin-top: 1.1rem;
+    }
+    .secondary-actions {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 0.65rem;
+    }
+    @media (max-width: 480px) {
+      .secondary-actions { grid-template-columns: 1fr; }
     }
     a.pill {
-      display: block;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 0.55rem;
       background: var(--surface-variant);
       border: 1px solid var(--border);
       color: var(--text-primary);
@@ -73,17 +133,63 @@
       border-radius: 999px;
       text-decoration: none;
       font-weight: 600;
-      transition: border-color 0.15s ease, color 0.15s ease;
+      font-size: 0.94rem;
+      transition: border-color 0.15s ease, background-color 0.15s ease, transform 0.1s ease;
     }
     a.pill.primary {
       background: var(--amber);
       border-color: var(--amber);
       color: #000000;
+      font-weight: 700;
+      font-size: 1rem;
+      padding: 0.95rem 1.3rem;
+    }
+    a.pill.primary:hover { background: var(--amber-bright); border-color: var(--amber-bright); }
+    a.pill.kofi {
+      background: rgba(230, 184, 0, 0.12);
+      border-color: rgba(230, 184, 0, 0.45);
+      color: #f3ce3d;
+    }
+    a.pill.kofi:hover {
+      background: rgba(230, 184, 0, 0.22);
+      border-color: #f3ce3d;
     }
     a.pill:hover { border-color: var(--amber); }
-    .guide {
+    .play-svg { width: 18px; height: 18px; flex-shrink: 0; }
+    .install-note {
+      margin: 0.55rem 0 0;
+      font-size: 0.8rem;
+      color: var(--text-secondary);
+    }
+    .features {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 0.75rem;
       margin-top: 1.5rem;
-      padding: 1.1rem 1.15rem;
+      text-align: left;
+    }
+    @media (max-width: 520px) {
+      .features { grid-template-columns: 1fr; }
+    }
+    .feat-card {
+      background: var(--amoled-black);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 0.9rem 1rem;
+    }
+    .feat-card h3 {
+      margin: 0 0 0.25rem;
+      font-size: 0.92rem;
+      color: #ffffff;
+    }
+    .feat-card p {
+      margin: 0;
+      font-size: 0.84rem;
+      color: var(--text-secondary);
+    }
+    .guide {
+      margin-top: 1.4rem;
+      padding: 1.15rem 1.2rem;
       background: var(--amoled-black);
       border: 1px solid var(--border);
       border-radius: 16px;
@@ -106,13 +212,31 @@
       border-radius: 5px;
       font-size: 0.82rem;
     }
-    .foot { margin-top: 1.4rem; font-size: 0.85rem; color: var(--text-secondary); }
+    .support-box {
+      margin-top: 1.25rem;
+      padding: 1.1rem 1.2rem;
+      background: var(--amoled-black);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      text-align: center;
+    }
+    .support-box p {
+      margin: 0 0 0.8rem;
+      font-size: 0.88rem;
+      color: var(--text-secondary);
+    }
+    .compat {
+      margin-top: 1.25rem;
+      font-size: 0.83rem;
+      color: var(--text-secondary);
+    }
+    .foot { margin-top: 1.2rem; font-size: 0.84rem; color: var(--text-secondary); }
   </style>
 </head>
 <body>
   <main>
     <div class="icon-wrap">
-      <svg viewBox="0 0 48 48" xmlns="http://www.w3.org/2000/svg" aria-label="OffGrid Maps watch icon">
+      <svg class="watch-icon" viewBox="0 0 48 48" xmlns="http://www.w3.org/2000/svg" aria-label="OffGrid Maps watch icon">
         <path fill="#000000" d="M24,24m-24,0a24,24 0,1 1,48 0a24,24 0,1 1,-48 0" />
         <path fill="none" stroke="#242424" stroke-width="1.2" d="M24,24m-20,0a20,20 0,1 1,40 0a20,20 0,1 1,-40 0" />
         <path fill="none" stroke="#FFFFFF" stroke-width="2.0" stroke-linejoin="round" stroke-linecap="round" d="M10,21 L18,12 L23,17 L30,9 L38,21" />
@@ -125,24 +249,80 @@
       </svg>
     </div>
     <h1>OffGrid Maps</h1>
-    <p class="tagline">Standalone offline hiking maps, elevation contours, survival POIs, and local GPX track recording for Wear OS watches.</p>
+    <div class="subtitle-badge">Wear OS 3 / 4 / 5 &middot; Free &middot; No Account</div>
+    <p class="tagline">Standalone offline hiking maps, 10 m &amp; 50 m elevation contours, survival water &amp; shelter radar, and local GPX tracking right on your wrist.</p>
     <div class="trail-bar" aria-hidden="true">
       <span></span><span></span><span></span><span></span>
     </div>
+
     <div class="actions">
-      <a class="pill primary" href="./privacy.html">Privacy Policy</a>
-      <a class="pill" href="mailto:appmanufacture.dev@gmail.com">Support: appmanufacture.dev@gmail.com</a>
+      <a class="pill primary" href="https://play.google.com/store/apps/details?id=cz.offgrid.maps" target="_blank" rel="noopener">
+        <svg class="play-svg" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+          <path d="M3.6 2.3c-.4.4-.6 1-.6 1.7v16c0 .7.2 1.3.6 1.7l.1.1 9-9v-.2l-9-9-.1.1zm12 12.1-3-3v-.2l3-3 .1.1 3.6 2c1 .6 1 1.5 0 2.1l-3.6 2-.1 0zm-3.1-3.1-8.1 8.1c.5.4 1.3.4 2.1 0l9.3-5.3-3.3-2.8zm0-.6 3.3-2.8-9.3-5.3c-.8-.4-1.6-.4-2.1 0l8.1 8.1z"/>
+        </svg>
+        Get it on Google Play (Wear OS)
+      </a>
+      <p class="install-note">Tip: On a phone, tap <strong>Install on more devices</strong> and select your Wear OS watch.</p>
+      <div class="secondary-actions">
+        <a class="pill kofi" href="https://ko-fi.com/offgridmaps" target="_blank" rel="noopener noreferrer">
+          <svg class="play-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M18 8h1a4 4 0 0 1 0 8h-1"/>
+            <path d="M2 8h16v9a4 4 0 0 1-4 4H6a4 4 0 0 1-4-4V8z"/>
+            <line x1="6" y1="1" x2="6" y2="4"/>
+            <line x1="10" y1="1" x2="10" y2="4"/>
+            <line x1="14" y1="1" x2="14" y2="4"/>
+          </svg>
+          Support on Ko-fi
+        </a>
+        <a class="pill" href="./privacy.html">Privacy Policy</a>
+      </div>
     </div>
+
+    <section class="features" aria-label="Key Features">
+      <article class="feat-card">
+        <h3>476 Offline Regions Worldwide</h3>
+        <p>Download complete vector base maps, color-coded hiking trails, contours, and outdoor POIs directly on your watch over Wi-Fi.</p>
+      </article>
+      <article class="feat-card">
+        <h3>AMOLED Black Battery Design</h3>
+        <p>True <code>#000000</code> background keeps OLED pixels off for all-day treks, with high-contrast trails and zero-glare night readability.</p>
+      </article>
+      <article class="feat-card">
+        <h3>Survival Water &amp; Shelter Radar</h3>
+        <p>Find the nearest springs, drinking water, mountain huts, shelters, and rescue points sorted by live distance and compass bearing.</p>
+      </article>
+      <article class="feat-card">
+        <h3>Standalone GNSS + Barometer GPX</h3>
+        <p>Direct watch GNSS lock, EGM2008 orthometric elevation, crash checkpoints, and automatic emergency GPX save at &le;5% battery.</p>
+      </article>
+    </section>
+
     <section class="guide" aria-label="GPX Import Guide">
       <h2>How to Send a GPX Route to Your Watch</h2>
       <ol>
-        <li><strong>Export `.gpx` on your phone</strong> (Mapy.com, Komoot, Strava, or Garmin Connect).</li>
+        <li><strong>Export <code>.gpx</code> on your phone</strong> (Mapy.com, Komoot, Strava, AllTrails, or Garmin Connect).</li>
         <li><strong>Send it to the watch</strong> via <strong>Quick Share</strong>, Bluetooth, or a Wear OS file manager (saved into <code>Download/</code>).</li>
         <li><strong>Open it in OffGrid Maps</strong> directly from the notification, or open <strong>Routes</strong> (auto-syncs <code>Download/</code> &amp; <code>Download/OffGridMaps/</code>) or tap <strong>+ Import GPX</strong>.</li>
         <li><strong>Via computer (ADB):</strong> run <code>adb push route.gpx /sdcard/Download/OffGridMaps/</code> and open <strong>Routes</strong>.</li>
       </ol>
     </section>
-    <p class="foot">AppManufacture &middot; <code>cz.offgrid.maps</code></p>
+
+    <section class="support-box" aria-label="Support OffGrid Maps">
+      <p>OffGrid Maps is 100% free with zero ads and zero accounts. If it helped you on the trail, you can help cover map hosting &amp; development with a coffee.</p>
+      <a class="pill kofi" href="https://ko-fi.com/offgridmaps" target="_blank" rel="noopener noreferrer">
+        <svg class="play-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M18 8h1a4 4 0 0 1 0 8h-1"/>
+          <path d="M2 8h16v9a4 4 0 0 1-4 4H6a4 4 0 0 1-4-4V8z"/>
+          <line x1="6" y1="1" x2="6" y2="4"/>
+          <line x1="10" y1="1" x2="10" y2="4"/>
+          <line x1="14" y1="1" x2="14" y2="4"/>
+        </svg>
+        Buy a Trail Coffee on Ko-fi
+      </a>
+    </section>
+
+    <p class="compat">Built and field-tested on Samsung Galaxy Watch Ultra &middot; Compatible with Wear OS 3/4/5 watches (Galaxy Watch 4–7/Ultra, Pixel Watch, TicWatch, OnePlus Watch).</p>
+    <p class="foot">AppManufacture &middot; <code>cz.offgrid.maps</code> &middot; <a href="mailto:appmanufacture.dev@gmail.com" style="color:var(--text-secondary);">appmanufacture.dev@gmail.com</a></p>
   </main>
 </body>
 </html>
