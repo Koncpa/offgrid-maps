@@ -7,14 +7,19 @@
   <meta name="description" content="Standalone offline topo trail maps, 10 m / 50 m elevation contours, survival water &amp; shelter radar, and GPX tracking for Wear OS smartwatches (Galaxy Watch Ultra, Pixel Watch). Zero account, zero ads, AMOLED black battery efficiency." />
   <meta name="keywords" content="Wear OS offline maps, Galaxy Watch Ultra hiking maps, Pixel Watch GPX, offline topo watch app, AMOLED hiking watch, standalone Wear OS navigation, KCT trail markers" />
   <link rel="canonical" href="https://offgridmaps.pages.dev/" />
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
 
   <meta property="og:type" content="website" />
   <meta property="og:url" content="https://offgridmaps.pages.dev/" />
   <meta property="og:title" content="OffGrid Maps — Offline Hiking Maps for Wear OS" />
   <meta property="og:description" content="476 global offline hiking regions, 10 m / 50 m contours, survival water &amp; shelter radar, and standalone GPX tracking on your Wear OS watch. Free, no account, no ads." />
-  <meta name="twitter:card" content="summary" />
+  <meta property="og:image" content="https://offgridmaps.pages.dev/assets/og-preview.png" />
+  <meta property="og:image:width" content="1024" />
+  <meta property="og:image:height" content="500" />
+  <meta name="twitter:card" content="summary_large_image" />
   <meta name="twitter:title" content="OffGrid Maps — Offline Hiking Maps for Wear OS" />
   <meta name="twitter:description" content="Standalone offline topo maps, contours &amp; GPX tracking for Galaxy Watch Ultra, Pixel Watch &amp; Wear OS 3+." />
+  <meta name="twitter:image" content="https://offgridmaps.pages.dev/assets/og-preview.png" />
 
   <script type="application/ld+json">
     {
@@ -29,6 +34,13 @@
         "priceCurrency": "USD"
       },
       "url": "https://offgridmaps.pages.dev/",
+      "image": "https://offgridmaps.pages.dev/assets/og-preview.png",
+      "screenshot": [
+        "https://offgridmaps.pages.dev/assets/01_austria_trails.png",
+        "https://offgridmaps.pages.dev/assets/02_traunstein_contours.png",
+        "https://offgridmaps.pages.dev/assets/03_survival_radar.png",
+        "https://offgridmaps.pages.dev/assets/04_global_catalog.png"
+      ],
       "downloadUrl": "https://play.google.com/store/apps/details?id=cz.offgrid.maps",
       "installUrl": "https://play.google.com/store/apps/details?id=cz.offgrid.maps",
       "publisher": {
@@ -64,7 +76,7 @@
       line-height: 1.6;
     }
     main {
-      max-width: 640px;
+      max-width: 720px;
       width: 100%;
       background: var(--dark-surface);
       border: 1px solid var(--border);
@@ -94,7 +106,7 @@
       letter-spacing: 0.03em;
       text-transform: uppercase;
     }
-    .tagline { margin: 0 auto 1.2rem; max-width: 520px; color: var(--text-secondary); font-size: 0.97rem; }
+    .tagline { margin: 0 auto 1.2rem; max-width: 540px; color: var(--text-secondary); font-size: 0.97rem; }
     .trail-bar {
       display: grid;
       grid-template-columns: repeat(4, 1fr);
@@ -112,6 +124,9 @@
       display: grid;
       gap: 0.7rem;
       margin-top: 1.1rem;
+      max-width: 540px;
+      margin-left: auto;
+      margin-right: auto;
     }
     .secondary-actions {
       display: grid;
@@ -134,7 +149,7 @@
       text-decoration: none;
       font-weight: 600;
       font-size: 0.94rem;
-      transition: border-color 0.15s ease, background-color 0.15s ease, transform 0.1s ease;
+      transition: border-color 0.15s ease, background-color 0.15s ease;
     }
     a.pill.primary {
       background: var(--amber);
@@ -157,15 +172,67 @@
     a.pill:hover { border-color: var(--amber); }
     .play-svg { width: 18px; height: 18px; flex-shrink: 0; }
     .install-note {
-      margin: 0.55rem 0 0;
+      margin: 0.3rem 0 0.2rem;
       font-size: 0.8rem;
       color: var(--text-secondary);
     }
+
+    /* Watch Screenshots Gallery */
+    .gallery-section {
+      margin-top: 1.75rem;
+    }
+    .section-heading {
+      margin: 0 0 0.9rem;
+      font-size: 0.82rem;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--text-secondary);
+    }
+    .watch-gallery {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 0.95rem;
+    }
+    @media (max-width: 640px) {
+      .watch-gallery { grid-template-columns: repeat(2, 1fr); gap: 1rem; }
+    }
+    .watch-shot {
+      margin: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 0.5rem;
+    }
+    .watch-bezel {
+      width: 100%;
+      max-width: 152px;
+      aspect-ratio: 1 / 1;
+      border-radius: 50%;
+      padding: 4px;
+      background: linear-gradient(145deg, #3a3a35, #141412);
+      border: 1px solid #3c3c36;
+      box-shadow: 0 6px 18px rgba(0, 0, 0, 0.65);
+      overflow: hidden;
+    }
+    .watch-bezel img {
+      width: 100%;
+      height: 100%;
+      display: block;
+      border-radius: 50%;
+      object-fit: cover;
+      background: #000000;
+    }
+    .watch-shot figcaption {
+      font-size: 0.78rem;
+      color: var(--text-secondary);
+      line-height: 1.3;
+    }
+
     .features {
       display: grid;
       grid-template-columns: 1fr 1fr;
       gap: 0.75rem;
-      margin-top: 1.5rem;
+      margin-top: 1.6rem;
       text-align: left;
     }
     @media (max-width: 520px) {
@@ -206,12 +273,58 @@
       padding-left: 1.2rem;
     }
     .guide li + li { margin-top: 0.45rem; }
-    .guide code {
+    .guide code, .faq code {
       background: var(--surface-variant);
       padding: 0.1rem 0.35rem;
       border-radius: 5px;
       font-size: 0.82rem;
     }
+
+    /* Zero-JS Accessible FAQ */
+    .faq {
+      margin-top: 1.25rem;
+      text-align: left;
+      display: grid;
+      gap: 0.55rem;
+    }
+    .faq h2 {
+      margin: 0 0 0.3rem;
+      font-size: 1rem;
+      color: #ffffff;
+      text-align: center;
+    }
+    .faq details {
+      background: var(--amoled-black);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 0.75rem 1rem;
+    }
+    .faq summary {
+      cursor: pointer;
+      font-weight: 600;
+      font-size: 0.9rem;
+      color: var(--text-primary);
+      list-style: none;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 0.6rem;
+    }
+    .faq summary::-webkit-details-marker { display: none; }
+    .faq summary::after {
+      content: "+";
+      color: var(--amber);
+      font-size: 1.1rem;
+      font-weight: 700;
+      flex-shrink: 0;
+    }
+    .faq details[open] summary::after { content: "−"; }
+    .faq details p {
+      margin: 0.55rem 0 0;
+      font-size: 0.85rem;
+      color: var(--text-secondary);
+    }
+
     .support-box {
       margin-top: 1.25rem;
       padding: 1.1rem 1.2rem;
@@ -230,7 +343,7 @@
       font-size: 0.83rem;
       color: var(--text-secondary);
     }
-    .foot { margin-top: 1.2rem; font-size: 0.84rem; color: var(--text-secondary); }
+    .foot { margin-top: 1.1rem; font-size: 0.84rem; color: var(--text-secondary); }
   </style>
 </head>
 <body>
@@ -262,7 +375,7 @@
         </svg>
         Get it on Google Play (Wear OS)
       </a>
-      <p class="install-note">Tip: On a phone, tap <strong>Install on more devices</strong> and select your Wear OS watch.</p>
+      <p class="install-note">Tip: On a phone, expand <strong>Available on more devices</strong> and select your Wear OS watch.</p>
       <div class="secondary-actions">
         <a class="pill kofi" href="https://ko-fi.com/offgridmaps" target="_blank" rel="noopener noreferrer">
           <svg class="play-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -277,6 +390,36 @@
         <a class="pill" href="./privacy.html">Privacy Policy</a>
       </div>
     </div>
+
+    <section class="gallery-section" aria-label="Watch Screenshots">
+      <h2 class="section-heading">Real Wear OS Watch Captures</h2>
+      <div class="watch-gallery">
+        <figure class="watch-shot">
+          <div class="watch-bezel">
+            <img src="./assets/01_austria_trails.png" alt="AMOLED black hiking trails in the Austrian Alps on Wear OS" width="480" height="480" loading="lazy" />
+          </div>
+          <figcaption>Marked Alpine &amp; Hiking Trails</figcaption>
+        </figure>
+        <figure class="watch-shot">
+          <div class="watch-bezel">
+            <img src="./assets/02_traunstein_contours.png" alt="10m and 50m elevation contours around Traunstein on Wear OS" width="480" height="480" loading="lazy" />
+          </div>
+          <figcaption>10 m &amp; 50 m Contours</figcaption>
+        </figure>
+        <figure class="watch-shot">
+          <div class="watch-bezel">
+            <img src="./assets/03_survival_radar.png" alt="Survival radar listing nearest water sources and shelters by distance and bearing" width="480" height="480" loading="lazy" />
+          </div>
+          <figcaption>Water &amp; Shelter Radar</figcaption>
+        </figure>
+        <figure class="watch-shot">
+          <div class="watch-bezel">
+            <img src="./assets/04_global_catalog.png" alt="Offline catalog with 476 regions across 6 continents on Wear OS" width="480" height="480" loading="lazy" />
+          </div>
+          <figcaption>476 Global Regions</figcaption>
+        </figure>
+      </div>
+    </section>
 
     <section class="features" aria-label="Key Features">
       <article class="feat-card">
@@ -305,6 +448,22 @@
         <li><strong>Open it in OffGrid Maps</strong> directly from the notification, or open <strong>Routes</strong> (auto-syncs <code>Download/</code> &amp; <code>Download/OffGridMaps/</code>) or tap <strong>+ Import GPX</strong>.</li>
         <li><strong>Via computer (ADB):</strong> run <code>adb push route.gpx /sdcard/Download/OffGridMaps/</code> and open <strong>Routes</strong>.</li>
       </ol>
+    </section>
+
+    <section class="faq" aria-label="Frequently Asked Questions">
+      <h2>Quick FAQ</h2>
+      <details>
+        <summary>Why does Google Play on my phone say &ldquo;not compatible&rdquo;?</summary>
+        <p>OffGrid Maps is currently a standalone Wear OS watch app (no phone UI required). On your phone&apos;s Google Play page, expand <strong>Available on more devices</strong> to install directly onto your watch, or search <code>cz.offgrid.maps</code> directly in Google Play on your watch.</p>
+      </details>
+      <details>
+        <summary>Does it work 100% without a phone or mobile signal?</summary>
+        <p>Yes. Once you download your region over Wi-Fi, vector maps, marked trails, 10 m / 50 m contours, water/shelter POIs, watch GNSS tracking, and barometric elevation all run completely offline on the watch.</p>
+      </details>
+      <details>
+        <summary>How much watch storage does an offline region use?</summary>
+        <p>Most regional packages use roughly 15–60 MB depending on mountain trail density. You can manage or delete downloaded regions anytime inside the <strong>Offline</strong> tab.</p>
+      </details>
     </section>
 
     <section class="support-box" aria-label="Support OffGrid Maps">
