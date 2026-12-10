@@ -128,7 +128,8 @@ class LocationTrackingService : Service() {
             altitudeMeters = mslAlt,
             timestampMillis = location.time,
             accuracyMeters = location.accuracy,
-            speedMps = if (location.hasSpeed()) location.speed else null
+            speedMps = if (location.hasSpeed()) location.speed else null,
+            bearingDegrees = LiveGpsManager.extractReliableBearingDegrees(location)
         )
         TrackingManager.addPoint(point)
 
@@ -258,7 +259,13 @@ class LocationTrackingService : Service() {
         fusedLocationClient.getCurrentLocation(currentReq, null)
             .addOnSuccessListener { loc ->
                 if (loc != null && TrackingManager.isTracking.value) {
-                    handleIncomingLocation(loc)
+                    val nowNs = SystemClock.elapsedRealtimeNanos()
+                    val hasRecentHwFix = isWatchHardwareGpsActive &&
+                        lastHardwareGpsElapsedRealtimeNs > 0L &&
+                        (nowNs - lastHardwareGpsElapsedRealtimeNs) < 5_000_000_000L
+                    if (!hasRecentHwFix) {
+                        handleIncomingLocation(loc)
+                    }
                     val snapshot = TrackingManager.trackPoints.value.toList()
                     val appCtx = applicationContext
                     ioExecutor.execute {
@@ -289,11 +296,12 @@ class LocationTrackingService : Service() {
                 .setWaitForAccurateLocation(false)
                 .build()
         } else {
-            // Screen off: continuous recording without long batching delay so lifting the wrist shows current position
+            // Screen off: batch backup FusedLocationProvider deliveries (15 s) to reduce Play Services wakeups
+            // while direct watch hardware GPS_PROVIDER continues unbatched (4 s / 10 s) and ACTION_SCREEN_ON flushes immediately.
             LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 4000L)
                 .setMinUpdateIntervalMillis(2500L)
                 .setMinUpdateDistanceMeters(2.0f)
-                .setMaxUpdateDelayMillis(5000L)
+                .setMaxUpdateDelayMillis(15_000L)
                 .setGranularity(Granularity.GRANULARITY_FINE)
                 .setWaitForAccurateLocation(false)
                 .build()

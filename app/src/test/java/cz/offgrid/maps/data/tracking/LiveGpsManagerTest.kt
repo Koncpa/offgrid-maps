@@ -227,4 +227,43 @@ class LiveGpsManagerTest {
         Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(2000))
         assertFalse("Stopped LiveGpsManager must never engage HW GPS when delayed runnable time passes", gpsManager.isWatchHardwareGpsActive)
     }
+
+    @Test
+    fun coarserFusedFix_doesNotDegradeFresherSharperWatchHardwareGnssLock() {
+        Shadows.shadowOf(app).grantPermissions(Manifest.permission.ACCESS_FINE_LOCATION)
+        gpsManager.start()
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(1600))
+        assertTrue(gpsManager.isWatchHardwareGpsActive)
+
+        // Watch dual-band L1+L5 GNSS delivers a crisp 3.5 m fix
+        val sharpWatchFix = makeLocation(49.2010, 16.6010, accuracy = 3.5f, provider = LocationManager.GPS_PROVIDER)
+        Shadows.shadowOf(locationManager).simulateLocation(sharpWatchFix)
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(49.2010, TrackingManager.currentLocation.value!!.latitude, 0.0001)
+
+        // 1 second later, Fused delivers a 9.0 m estimate shifted across the street -> must be ignored
+        val coarserFused = makeLocation(49.2015, 16.6015, accuracy = 9.0f, provider = "fused")
+        gpsManager.fusedLocationCallback.onLocationResult(LocationResult.create(listOf(coarserFused)))
+        assertEquals(
+            "Coarser 9 m fused estimate must not overwrite 3.5 m watch GNSS lock",
+            49.2010,
+            TrackingManager.currentLocation.value!!.latitude,
+            0.0001
+        )
+    }
+
+    @Test
+    fun extractReliableBearingDegrees_filtersUncertainBearings() {
+        val good = makeLocation(49.19, 16.61, accuracy = 4.0f).apply {
+            bearing = 142.5f
+            bearingAccuracyDegrees = 18.0f
+        }
+        assertEquals(142.5f, LiveGpsManager.extractReliableBearingDegrees(good)!!, 0.01f)
+
+        val noisy = makeLocation(49.19, 16.61, accuracy = 4.0f).apply {
+            bearing = 142.5f
+            bearingAccuracyDegrees = 95.0f
+        }
+        assertNull("Bearing with >45 deg uncertainty must be rejected", LiveGpsManager.extractReliableBearingDegrees(noisy))
+    }
 }

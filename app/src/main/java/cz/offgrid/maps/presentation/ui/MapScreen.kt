@@ -9,10 +9,13 @@ import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -23,22 +26,34 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.rotary.onRotaryScrollEvent
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
-import androidx.wear.compose.foundation.lazy.AutoCenteringParams
+import androidx.wear.compose.foundation.BasicSwipeToDismissBox
+import androidx.wear.compose.foundation.SwipeToDismissValue
 import androidx.wear.compose.foundation.lazy.ScalingLazyColumn
+import androidx.wear.compose.foundation.lazy.ScalingLazyColumnDefaults
 import androidx.wear.compose.foundation.lazy.ScalingLazyListAnchorType
+import androidx.wear.compose.foundation.lazy.ScalingLazyListState
 import androidx.wear.compose.foundation.lazy.items
-import androidx.wear.compose.foundation.lazy.rememberScalingLazyListState
+import androidx.wear.compose.foundation.rememberSwipeToDismissBoxState
 import androidx.wear.compose.material.*
 import cz.offgrid.maps.data.map.MapFileManager
 import cz.offgrid.maps.data.map.OfflinePresetRegion
@@ -68,6 +83,67 @@ import kotlin.math.cos
 import kotlin.math.pow
 import kotlin.math.roundToInt
 
+private val SCALE_BAR_STEPS = intArrayOf(20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000)
+
+private val CONTINENT_ORDER = listOf(
+    "Europe",
+    "North America",
+    "South America",
+    "Asia",
+    "Africa",
+    "Australia & Oceania"
+)
+
+private val CARDINAL_DIRECTIONS = arrayOf("N", "NE", "E", "SE", "S", "SW", "W", "NW")
+
+private data class ContinentSummaryRow(
+    val name: String,
+    val countryCount: Int,
+    val regionCount: Int,
+    val savedCount: Int
+)
+
+private data class CountrySummaryRow(
+    val name: String,
+    val regionCount: Int,
+    val savedCount: Int
+)
+
+private sealed interface OverlayPage {
+    val tabIndex: Int
+
+    data object Routes : OverlayPage {
+        override val tabIndex: Int = 0
+    }
+
+    data object Pois : OverlayPage {
+        override val tabIndex: Int = 2
+    }
+
+    data object MapsRoot : OverlayPage {
+        override val tabIndex: Int = 1
+    }
+
+    data object MapsSaved : OverlayPage {
+        override val tabIndex: Int = 1
+    }
+
+    data class MapsContinent(val continentName: String) : OverlayPage {
+        override val tabIndex: Int = 1
+    }
+
+    data class MapsCountry(val continentName: String, val countryName: String) : OverlayPage {
+        override val tabIndex: Int = 1
+    }
+
+    fun parentPage(): OverlayPage? = when (this) {
+        is MapsCountry -> MapsContinent(continentName)
+        is MapsContinent -> MapsRoot
+        MapsSaved -> MapsRoot
+        Routes, Pois, MapsRoot -> null
+    }
+}
+
 /**
  * Primary map screen designed around Czech Tourist Club (KCT) trail blazes and Ultra-Pure AMOLED
  * black palette, compatible with all Wear OS smartwatches (with automatic sensor fallback).
@@ -91,13 +167,8 @@ fun MapScreen(
     var availableGpxFiles by remember { mutableStateOf<List<File>>(emptyList()) }
     var isFollowingGps by remember { mutableStateOf(true) }
 
-    // Intercept system edge-swipe Back gesture (closes the GPX/Offline modal if open)
-    BackHandler(enabled = true) {
-        if (showGpxPicker) {
-            showGpxPicker = false
-        }
-    }
-
+    // Note: on the main map, hardware Back exits cleanly (Wear OS WQ-N1) while windowSwipeToDismiss=false
+    // protects map panning. Inside GpxRoutePickerOverlay, both hardware Back and swipe-right step back / dismiss.
     var isScreenVisible by remember { mutableStateOf(true) }
 
     // Start on user's last known position (or nearest saved region / fallback)
@@ -200,6 +271,7 @@ fun MapScreen(
     LaunchedEffect(latestGpsPoint, isScreenVisible) {
         if (isScreenVisible) {
             latestGpsPoint?.let { pt ->
+                compassManager.updateLocationForHeading(pt)
                 val newLatLng = LatLng(pt.latitude, pt.longitude)
                 activeLocation = newLatLng
                 OfflineRegionHelper.saveLastKnownCenter(context, pt.latitude, pt.longitude)
@@ -273,9 +345,24 @@ fun MapScreen(
         }
     }
 
+    val configuration = LocalConfiguration.current
+    val layoutMetrics = remember(configuration.screenWidthDp, configuration.isScreenRound) {
+        computeRoundWatchLayoutMetrics(
+            screenWidthDp = configuration.screenWidthDp,
+            isRound = configuration.isScreenRound
+        )
+    }
+
+    LaunchedEffect(showGpxPicker) {
+        if (!showGpxPicker) {
+            focusRequester.requestFocus()
+        }
+    }
+
     // Shared diameter and border thickness for symmetry across all 4 circular buttons
-    val buttonSize = 38.dp
+    val buttonSize = layoutMetrics.buttonSizeDp.dp
     val buttonBorder = 1.5.dp
+    val buttonLabelFontSize = if (layoutMetrics.isCompactWatch) 8.5.sp else 9.5.sp
 
     Box(
         modifier = modifier
@@ -285,10 +372,10 @@ fun MapScreen(
             .focusable()
             .rotaryZoom(
                 onZoomIn = {
-                    if (zoomLevel < 18.0f) zoomLevel += 0.5f
+                    if (!showGpxPicker && zoomLevel < 18.0f) zoomLevel += 0.5f
                 },
                 onZoomOut = {
-                    if (zoomLevel > 6.0f) zoomLevel -= 0.5f
+                    if (!showGpxPicker && zoomLevel > 6.0f) zoomLevel -= 0.5f
                 }
             )
     ) {
@@ -314,13 +401,14 @@ fun MapScreen(
             }
         )
 
-        // Top status pill with KCT trail blaze badge (always compact, never clipped by the round bezel)
+        // Top status pill with KCT trail blaze badge (capsule shape sized for the circular chord)
         Row(
             modifier = Modifier
                 .align(Alignment.TopCenter)
-                .padding(top = 8.dp)
-                .clip(RoundedCornerShape(12.dp))
-                .background(AmoledBlack.copy(alpha = 0.92f), RoundedCornerShape(12.dp))
+                .padding(top = layoutMetrics.topPillTopPaddingDp.dp)
+                .widthIn(max = layoutMetrics.topPillMaxWidthDp.dp)
+                .clip(RoundedCornerShape(50))
+                .background(AmoledBlack.copy(alpha = 0.92f), RoundedCornerShape(50))
                 .border(
                     width = if (isTracking || isOffRoute) 1.5.dp else 1.dp,
                     color = when {
@@ -329,7 +417,7 @@ fun MapScreen(
                         plannedRouteName != null -> TrailBlue
                         else -> DarkSurfaceVariant
                     },
-                    shape = RoundedCornerShape(12.dp)
+                    shape = RoundedCornerShape(50)
                 )
                 .clickable {
                     view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
@@ -342,7 +430,7 @@ fun MapScreen(
                     OfflineRegionHelper.refreshSavedRegions(context)
                     OfflineRegionHelper.syncCatalogFromGithub(context)
                 }
-                .padding(horizontal = 9.dp, vertical = 3.dp),
+                .padding(horizontal = if (layoutMetrics.isCompactWatch) 8.dp else 9.dp, vertical = 3.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.Center
         ) {
@@ -354,7 +442,7 @@ fun MapScreen(
                     else -> TrailGreen
                 }
             )
-            Spacer(modifier = Modifier.width(6.dp))
+            Spacer(modifier = Modifier.width(5.dp))
 
             val displayAltitude = currentAltitudeMeters ?: latestGpsPoint?.altitudeMeters
             val altitudeText = displayAltitude?.let { "▲ ${it.roundToInt()} m" }
@@ -366,38 +454,50 @@ fun MapScreen(
             Text(
                 text = pillLabel,
                 color = OutdoorTextPrimary,
-                fontSize = 10.sp,
-                fontWeight = FontWeight.Bold
+                fontSize = if (layoutMetrics.isCompactWatch) 9.5.sp else 10.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false)
             )
 
-            Spacer(modifier = Modifier.width(6.dp))
+            Spacer(modifier = Modifier.width(5.dp))
 
-            CompassCardinalText(azimuthFlow = compassManager.azimuthDegrees)
+            CompassCardinalText(
+                azimuthFlow = compassManager.azimuthDegrees,
+                fontSize = if (layoutMetrics.isCompactWatch) 9.5.sp else 10.sp
+            )
         }
 
         if (isOffRoute) {
             Box(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
-                    .padding(top = 31.dp)
-                    .background(AmoledBlack.copy(alpha = 0.94f), RoundedCornerShape(8.dp))
-                    .border(1.2.dp, TrailRed, RoundedCornerShape(8.dp))
+                    .padding(top = layoutMetrics.subPillTopPaddingDp.dp)
+                    .widthIn(max = layoutMetrics.subPillMaxWidthDp.dp)
+                    .background(AmoledBlack.copy(alpha = 0.94f), RoundedCornerShape(50))
+                    .border(1.2.dp, TrailRed, RoundedCornerShape(50))
                     .padding(horizontal = 7.dp, vertical = 2.dp)
             ) {
                 Text(
                     text = "Off route (>60 m)",
                     color = TrailRed,
                     fontSize = 8.5.sp,
-                    fontWeight = FontWeight.Bold
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
         } else if (isTracking) {
             Box(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
-                    .padding(top = 31.dp)
-                    .background(AmoledBlack.copy(alpha = 0.94f), RoundedCornerShape(8.dp))
-                    .border(1.1.dp, TrailRed, RoundedCornerShape(8.dp))
+                    .padding(top = layoutMetrics.subPillTopPaddingDp.dp)
+                    .widthIn(max = layoutMetrics.subPillMaxWidthDp.dp)
+                    .background(AmoledBlack.copy(alpha = 0.94f), RoundedCornerShape(50))
+                    .border(1.1.dp, TrailRed, RoundedCornerShape(50))
                     .padding(horizontal = 7.dp, vertical = 2.dp)
             ) {
                 Text(
@@ -408,14 +508,18 @@ fun MapScreen(
                     ),
                     color = OutdoorTextPrimary,
                     fontSize = 8.5.sp,
-                    fontWeight = FontWeight.Bold
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
         } else {
             Box(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
-                    .padding(top = 30.dp)
+                    .padding(top = (layoutMetrics.subPillTopPaddingDp - 1).dp)
+                    .widthIn(max = layoutMetrics.subPillMaxWidthDp.dp)
             ) {
                 MapScaleBar(
                     latitude = activeLocation.latitude,
@@ -429,16 +533,20 @@ fun MapScreen(
             Box(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
-                    .padding(bottom = 58.dp)
-                    .background(AmoledBlack.copy(alpha = 0.94f), RoundedCornerShape(10.dp))
-                    .border(1.2.dp, TrailGreen, RoundedCornerShape(10.dp))
+                    .padding(bottom = layoutMetrics.bottomBannerPaddingDp.dp)
+                    .widthIn(max = layoutMetrics.bottomBannerMaxWidthDp.dp)
+                    .background(AmoledBlack.copy(alpha = 0.94f), RoundedCornerShape(50))
+                    .border(1.2.dp, TrailGreen, RoundedCornerShape(50))
                     .padding(horizontal = 8.dp, vertical = 3.dp)
             ) {
                 Text(
                     text = summary,
                     color = TrailGreen,
-                    fontSize = 9.sp,
-                    fontWeight = FontWeight.Bold
+                    fontSize = 8.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
         }
@@ -452,7 +560,11 @@ fun MapScreen(
             !dismissOfflinePrompt &&
             latestGpsPoint != null
         ) {
-            val nearestPreset = remember(catalogRegions, activeLocation) {
+            val (nearestQLat, nearestQLon) = quantizeCoordBucket(
+                activeLocation.latitude,
+                activeLocation.longitude
+            )
+            val nearestPreset = remember(catalogRegions, nearestQLat, nearestQLon) {
                 catalogRegions.minByOrNull { preset ->
                     TrackingManager.calculateDistanceMeters(
                         activeLocation.latitude, activeLocation.longitude,
@@ -464,10 +576,11 @@ fun MapScreen(
                 Row(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
-                        .padding(bottom = 58.dp, start = 22.dp, end = 22.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(AmoledBlack.copy(alpha = 0.94f), RoundedCornerShape(12.dp))
-                        .border(1.2.dp, TrailBlue, RoundedCornerShape(12.dp))
+                        .padding(bottom = layoutMetrics.bottomBannerPaddingDp.dp)
+                        .widthIn(max = layoutMetrics.bottomBannerMaxWidthDp.dp)
+                        .clip(RoundedCornerShape(50))
+                        .background(AmoledBlack.copy(alpha = 0.94f), RoundedCornerShape(50))
+                        .border(1.2.dp, TrailBlue, RoundedCornerShape(50))
                         .clickable {
                             view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
                             OfflineRegionHelper.downloadPresetRegion(context, nearestPreset)
@@ -479,17 +592,20 @@ fun MapScreen(
                     Text(
                         text = "⬇ Get: ${nearestPreset.title}",
                         color = TrailBlue,
-                        fontSize = 9.sp,
+                        fontSize = 8.5.sp,
                         fontWeight = FontWeight.Bold,
                         maxLines = 1,
+                        softWrap = false,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false)
                     )
                     Text(
                         text = "✕",
                         color = OutdoorTextSecondary,
-                        fontSize = 9.5.sp,
+                        fontSize = 9.sp,
                         fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        softWrap = false,
                         modifier = Modifier
                             .clickable { dismissOfflinePrompt = true }
                             .padding(horizontal = 2.dp)
@@ -498,7 +614,7 @@ fun MapScreen(
             }
         }
 
-        // Center-left: Zoom Out (−) styled in KCT BLUE trail color (symmetrical 38.dp)
+        // Center-left: Zoom Out (−) styled in KCT BLUE trail color
         Button(
             onClick = {
                 view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
@@ -509,7 +625,7 @@ fun MapScreen(
             },
             modifier = Modifier
                 .align(Alignment.CenterStart)
-                .padding(start = 8.dp)
+                .padding(start = layoutMetrics.sideButtonInsetDp.dp)
                 .size(buttonSize)
                 .border(buttonBorder, TrailBlue, CircleShape),
             colors = ButtonDefaults.buttonColors(
@@ -519,12 +635,14 @@ fun MapScreen(
         ) {
             Text(
                 text = "−",
-                fontSize = 18.sp,
-                fontWeight = FontWeight.Bold
+                fontSize = 17.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                softWrap = false
             )
         }
 
-        // Center-right: Zoom In (+) styled in KCT YELLOW trail color (symmetrical 38.dp)
+        // Center-right: Zoom In (+) styled in KCT YELLOW trail color
         Button(
             onClick = {
                 view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
@@ -535,7 +653,7 @@ fun MapScreen(
             },
             modifier = Modifier
                 .align(Alignment.CenterEnd)
-                .padding(end = 8.dp)
+                .padding(end = layoutMetrics.sideButtonInsetDp.dp)
                 .size(buttonSize)
                 .border(buttonBorder, TrailYellow, CircleShape),
             colors = ButtonDefaults.buttonColors(
@@ -545,18 +663,20 @@ fun MapScreen(
         ) {
             Text(
                 text = "+",
-                fontSize = 18.sp,
-                fontWeight = FontWeight.Bold
+                fontSize = 17.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                softWrap = false
             )
         }
 
         // Bottom bar: Trek recording (KCT RED) and GPS Lock/Center (KCT GREEN)
-        // Compact center spacing ensures buttons are never clipped by the round watch bezel
+        // Compact center spacing ensures buttons stay comfortably inside the round watch bezel
         Row(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
-                .padding(bottom = 14.dp),
-            horizontalArrangement = Arrangement.spacedBy(20.dp),
+                .padding(bottom = layoutMetrics.bottomBarPaddingDp.dp),
+            horizontalArrangement = Arrangement.spacedBy(layoutMetrics.bottomBarSpacingDp.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             // Trek recording toggle button (REC / STOP) styled in KCT RED trail color
@@ -596,16 +716,23 @@ fun MapScreen(
             ) {
                 Text(
                     text = if (isTracking) "STOP" else "REC",
-                    fontSize = 9.sp,
-                    fontWeight = FontWeight.Bold
+                    fontSize = buttonLabelFontSize,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    softWrap = false
                 )
             }
 
-            // Satellite lock indicator (Green = satellite fix including forest canopy <= 20 m, Yellow = acquiring satellites)
-            val hasStrictGpsLock = latestGpsPoint?.let {
-                it.accuracyMeters in 0.1f..LiveGpsManager.FOREST_SAT_ACCURACY_METERS
-            } == true
-            val gpsIndicatorColor = if (hasStrictGpsLock) TrailGreen else TrailYellow
+            // 3-tier satellite lock indicator:
+            // Green = crisp open-sky satellite lock (<= 10 m)
+            // Amber = moderate forest/urban fix (10..20 m)
+            // Yellow = coarse estimate (> 20 m) or acquiring satellites
+            val gpsAccuracy = latestGpsPoint?.accuracyMeters
+            val gpsIndicatorColor = when {
+                gpsAccuracy != null && gpsAccuracy in 0.1f..LiveGpsManager.STRICT_ACCURACY_METERS -> TrailGreen
+                gpsAccuracy != null && gpsAccuracy <= LiveGpsManager.FOREST_SAT_ACCURACY_METERS -> OutdoorAmber
+                else -> TrailYellow
+            }
 
             // Button for immediate re-centering, forcing a fresh satellite fix, and locking camera follow
             Button(
@@ -642,15 +769,18 @@ fun MapScreen(
             ) {
                 Text(
                     text = "GPS",
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.Bold
+                    fontSize = buttonLabelFontSize,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    softWrap = false
                 )
             }
         }
 
-        // AMOLED modal overlay split into two tabs: 1) GPX Routes, 2) Offline Maps
+        // AMOLED modal overlay split into three tabs: 1) Routes, 2) POIs, 3) Offline Maps
         if (showGpxPicker) {
             GpxRoutePickerOverlay(
+                layoutMetrics = layoutMetrics,
                 files = availableGpxFiles,
                 activeRouteName = plannedRouteName,
                 savedRegions = savedOfflineRegions,
@@ -670,9 +800,9 @@ fun MapScreen(
                             pts to closest
                         }
                         if (points.isNotEmpty() && closestPt != null) {
-                            // Always load and render the selected route (new list instance forces GeoJsonSource refresh)
-                            TrackingManager.setPlannedRoute(null, emptyList())
-                            TrackingManager.setPlannedRoute(file.nameWithoutExtension, points.toList())
+                            if (plannedRouteName != file.nameWithoutExtension || plannedRoutePoints != points) {
+                                TrackingManager.setPlannedRoute(file.nameWithoutExtension, points)
+                            }
                             isFollowingGps = false
 
                             val focusLatLng = LatLng(closestPt.latitude, closestPt.longitude)
@@ -758,8 +888,7 @@ private fun MapScaleBar(
     val metersPerDp = (156543.03392 * cos(Math.toRadians(latitude))) / 2.0.pow(zoomLevel.toDouble())
     val targetMeters = metersPerDp * 34.0
 
-    val niceSteps = intArrayOf(20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000)
-    val chosenMeters = niceSteps.minByOrNull { kotlin.math.abs(it - targetMeters) } ?: 200
+    val chosenMeters = SCALE_BAR_STEPS.minByOrNull { kotlin.math.abs(it - targetMeters) } ?: 200
     val barWidthDp = (chosenMeters / metersPerDp).coerceIn(22.0, 44.0).dp
     val label = if (chosenMeters >= 1000) "${chosenMeters / 1000} km" else "$chosenMeters m"
 
@@ -794,7 +923,9 @@ private fun MapScaleBar(
             text = label,
             color = OutdoorTextSecondary,
             fontSize = 8.sp,
-            fontWeight = FontWeight.Bold
+            fontWeight = FontWeight.Bold,
+            maxLines = 1,
+            softWrap = false
         )
     }
 }
@@ -803,10 +934,11 @@ private fun MapScaleBar(
  * Pure black AMOLED overlay menu with three tabs:
  * 1) Routes (remaining route distance/ascent, GPX import, route list, delete)
  * 2) POIs (Survival Radar: nearest springs/water, shelters/huts, saddles & landmarks)
- * 3) Offline (Nearby GPS shortcut, saved regions, and 3-level Continent -> Country -> Region catalog)
+ * 3) Maps (Nearby GPS shortcut, saved regions, and 3-level Continent -> Country -> Region catalog)
  */
 @Composable
 private fun GpxRoutePickerOverlay(
+    layoutMetrics: RoundWatchLayoutMetrics,
     files: List<File>,
     activeRouteName: String?,
     savedRegions: List<SavedOfflineRegion>,
@@ -825,25 +957,40 @@ private fun GpxRoutePickerOverlay(
     onDeleteOfflineRegion: (SavedOfflineRegion) -> Unit,
     onDismiss: () -> Unit
 ) {
-    // 0 = Routes, 1 = Offline Maps, 2 = Survival POIs
-    var selectedTab by remember { mutableIntStateOf(0) }
-    var selectedContinent by remember { mutableStateOf<String?>(null) }
-    var selectedCountry by remember { mutableStateOf<String?>(null) }
-    var showSavedMaps by remember { mutableStateOf(false) }
+    var currentPage by remember { mutableStateOf<OverlayPage>(OverlayPage.Routes) }
     var expandedSavedCountries by remember { mutableStateOf(emptySet<String>()) }
+    val pageListStates = remember { mutableMapOf<OverlayPage, ScalingLazyListState>() }
+
+    // Retain scroll offsets only along the active navigation stack (root -> continent -> country)
+    // so stepping back restores where the user tapped, while fresh entries always start at index 0.
+    SideEffect {
+        val activeChain = generateSequence(currentPage) { it.parentPage() }.toSet()
+        pageListStates.keys.retainAll(activeChain)
+    }
+
+    fun listStateFor(page: OverlayPage): ScalingLazyListState =
+        pageListStates.getOrPut(page) { ScalingLazyListState(initialCenterItemIndex = 0) }
 
     val stepBackOrDismiss = {
-        when {
-            selectedTab == 1 && showSavedMaps -> showSavedMaps = false
-            selectedTab == 1 && selectedCountry != null -> selectedCountry = null
-            selectedTab == 1 && selectedContinent != null -> selectedContinent = null
-            else -> onDismiss()
+        val parent = currentPage.parentPage()
+        if (parent != null) {
+            currentPage = parent
+        } else {
+            onDismiss()
         }
     }
 
     BackHandler(enabled = true) {
         stepBackOrDismiss()
     }
+
+    val activeTab = currentPage.tabIndex
+    val activeContinentName = when (val page = currentPage) {
+        is OverlayPage.MapsContinent -> page.continentName
+        is OverlayPage.MapsCountry -> page.continentName
+        else -> null
+    }
+    val activeCountryName = (currentPage as? OverlayPage.MapsCountry)?.countryName
 
     val catalogRegions by OfflineRegionHelper.catalogRegions.collectAsState()
     val queuedRegions by OfflineRegionHelper.queuedRegions.collectAsState()
@@ -865,9 +1012,16 @@ private fun GpxRoutePickerOverlay(
             .entries
             .sortedBy { it.key }
     }
+    val savedSummary = remember(savedRegions, savedGroupedByCountry) {
+        if (savedRegions.isEmpty()) {
+            "No offline maps saved yet"
+        } else {
+            savedGroupedByCountry.joinToString(", ") { "${it.key} (${it.value.size})" }
+        }
+    }
     val (qLat, qLon) = quantizeCoordBucket(currentLat, currentLon)
-    val nearbyRegions = remember(selectedTab, catalogRegions, savedByTitle, qLat, qLon) {
-        if (selectedTab != 1) {
+    val nearbyRegions = remember(activeTab, catalogRegions, savedByTitle, qLat, qLon) {
+        if (activeTab != 1) {
             emptyList()
         } else {
             catalogRegions
@@ -882,29 +1036,30 @@ private fun GpxRoutePickerOverlay(
                 .take(2)
         }
     }
-    val continentOrder = listOf(
-        "Europe",
-        "North America",
-        "South America",
-        "Asia",
-        "Africa",
-        "Australia & Oceania"
-    )
-    val regionsByContinent = remember(catalogRegions) {
+    val continentRows = remember(catalogRegions, savedByTitle) {
         val grouped = catalogRegions.groupBy { it.continent }
-        continentOrder.mapNotNull { cont -> grouped[cont]?.let { cont to it } }
+        CONTINENT_ORDER.mapNotNull { cont ->
+            grouped[cont]?.let { contRegions ->
+                ContinentSummaryRow(
+                    name = cont,
+                    countryCount = contRegions.map { it.countryName }.distinct().size,
+                    regionCount = contRegions.size,
+                    savedCount = contRegions.count { it.title in savedByTitle }
+                )
+            }
+        }
     }
 
-    val remainingRouteStats = remember(selectedTab, activeRouteName, qLat, qLon) {
-        if (selectedTab == 0 && activeRouteName != null) {
+    val remainingRouteStats = remember(activeTab, activeRouteName, qLat, qLon) {
+        if (activeTab == 0 && activeRouteName != null) {
             TrackingManager.calculateRemainingRouteStats(currentLat, currentLon)
         } else {
             null
         }
     }
 
-    val enrichedPois = remember(selectedTab, activePois, qLat, qLon) {
-        if (selectedTab != 2) {
+    val enrichedPois = remember(activeTab, activePois, qLat, qLon) {
+        if (activeTab != 2) {
             emptyList()
         } else {
             activePois.map { poi ->
@@ -928,615 +1083,706 @@ private fun GpxRoutePickerOverlay(
         enrichedPois.filter { it.first.category in setOf("viewpoint", "saddle", "landmark", "rescue") }.take(4)
     }
 
+    val countryRows = remember(catalogRegions, activeContinentName, savedByTitle) {
+        val cont = activeContinentName ?: return@remember emptyList()
+        catalogRegions
+            .filter { it.continent == cont }
+            .groupBy { it.countryName }
+            .entries
+            .map { (countryName, cRegions) ->
+                CountrySummaryRow(
+                    name = countryName,
+                    regionCount = cRegions.size,
+                    savedCount = cRegions.count { it.title in savedByTitle }
+                )
+            }
+    }
+    val regionsInCountry = remember(catalogRegions, activeCountryName) {
+        val country = activeCountryName ?: return@remember emptyList()
+        catalogRegions.filter { it.countryName == country }
+    }
+
     val isDownloading = activeDownloadTitle != null || offlineStatus.startsWith("DL")
-    val hasPinnedStatus = selectedTab == 1 && (isDownloading || !downloadError.isNullOrBlank())
-    val isCompactWatch = LocalConfiguration.current.screenWidthDp <= 205
-    val overlayHorizontalPadding = if (isCompactWatch) 12.dp else 20.dp
-    val overlayItemSpacing = if (isCompactWatch) 5.dp else 7.dp
-    val listState = rememberScalingLazyListState(initialCenterItemIndex = 0)
+    val overlayCoroutineScope = rememberCoroutineScope()
 
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(AmoledBlack.copy(alpha = 0.96f))
-            .padding(horizontal = overlayHorizontalPadding),
-        contentAlignment = Alignment.Center
-    ) {
-        Column(modifier = Modifier.fillMaxSize()) {
-            if (hasPinnedStatus) {
-                Column(
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(
-                            top = if (isCompactWatch) 20.dp else 26.dp,
-                            start = if (isCompactWatch) 8.dp else 16.dp,
-                            end = if (isCompactWatch) 8.dp else 16.dp,
-                            bottom = 4.dp
-                        )
-                ) {
-                    if (isDownloading) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(14.dp))
-                                .background(DarkSurface)
-                                .border(1.6.dp, TrailYellow, RoundedCornerShape(14.dp))
-                                .padding(horizontal = 10.dp, vertical = 6.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            val queueSuffix = if (queuedRegions.isNotEmpty()) " · +${queuedRegions.size}" else ""
-                            val dlLabel = if (!activeDownloadTitle.isNullOrBlank()) {
-                                "⏳ $activeDownloadTitle ($offlineStatus)$queueSuffix"
-                            } else {
-                                "⏳ Downloading ($offlineStatus)$queueSuffix"
-                            }
-                            Text(
-                                text = dlLabel,
-                                color = TrailYellow,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
+    val scalingParams = if (layoutMetrics.isRound) {
+        ScalingLazyColumnDefaults.scalingParams(
+            edgeScale = 0.55f,
+            edgeAlpha = 0.0f,
+            minTransitionArea = 0.22f,
+            maxTransitionArea = 0.28f
+        )
+    } else {
+        ScalingLazyColumnDefaults.scalingParams(
+            edgeScale = 0.9f,
+            edgeAlpha = 0.85f,
+            minTransitionArea = 0.10f,
+            maxTransitionArea = 0.15f
+        )
+    }
+
+    val renderOverlayPage: @Composable (OverlayPage, Boolean) -> Unit = { page, isInteractive ->
+        val pageTab = page.tabIndex
+        val pageListState = listStateFor(page)
+        val listModifier = if (isInteractive) {
+            val pageFocusRequester = remember { FocusRequester() }
+            LaunchedEffect(Unit) {
+                pageFocusRequester.requestFocus()
+            }
+            Modifier
+                .fillMaxSize()
+                .onPreviewKeyEvent { keyEvent ->
+                    if (keyEvent.key == Key.Back) {
+                        if (keyEvent.type == KeyEventType.KeyUp) {
+                            stepBackOrDismiss()
                         }
-                    }
-                    if (!downloadError.isNullOrBlank()) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(14.dp))
-                                .background(DarkSurface)
-                                .border(1.4.dp, TrailRed, RoundedCornerShape(14.dp))
-                                .padding(horizontal = 10.dp, vertical = 5.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = "⚠ $downloadError",
-                                color = TrailRed,
-                                fontSize = 9.5.sp,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
+                        true
+                    } else {
+                        false
                     }
                 }
-            }
+                .onRotaryScrollEvent { event ->
+                    overlayCoroutineScope.launch {
+                        pageListState.scrollBy(event.verticalScrollPixels)
+                    }
+                    true
+                }
+                .focusRequester(pageFocusRequester)
+                .focusable()
+        } else {
+            Modifier.fillMaxSize()
+        }
 
-            ScalingLazyColumn(
-                state = listState,
-                anchorType = ScalingLazyListAnchorType.ItemStart,
-                autoCentering = AutoCenteringParams(itemIndex = 0),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(overlayItemSpacing),
-                contentPadding = PaddingValues(
-                    top = if (hasPinnedStatus) 4.dp else if (isCompactWatch) 22.dp else 30.dp,
-                    bottom = if (isCompactWatch) 28.dp else 40.dp
-                ),
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(AmoledBlack)
+        ) {
+            Scaffold(
+                vignette = {
+                    if (layoutMetrics.isRound) {
+                        Vignette(vignettePosition = VignettePosition.TopAndBottom)
+                    }
+                },
+                positionIndicator = {
+                    PositionIndicator(scalingLazyListState = pageListState)
+                }
             ) {
-            // Top tab switcher: [Routes] | [POIs] | [Offline] sized for the round-screen chord
-            item(key = "tab_switcher") {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                ScalingLazyColumn(
+                    state = pageListState,
+                    anchorType = ScalingLazyListAnchorType.ItemStart,
+                    autoCentering = null,
+                    scalingParams = scalingParams,
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(layoutMetrics.overlayItemSpacingDp.dp),
+                    contentPadding = PaddingValues(
+                        top = if (layoutMetrics.isRound) 0.dp else layoutMetrics.overlayTopPaddingDp.dp,
+                        bottom = if (layoutMetrics.isRound) 0.dp else layoutMetrics.overlayBottomPaddingDp.dp,
+                        start = layoutMetrics.overlayHorizontalPaddingDp.dp,
+                        end = layoutMetrics.overlayHorizontalPaddingDp.dp
+                    ),
+                    modifier = listModifier
                 ) {
-                    OverlayTabPill(
-                        label = if (files.isNotEmpty()) "Routes (${files.size})" else "Routes",
-                        selected = selectedTab == 0,
-                        accentColor = TrailGreen,
-                        modifier = Modifier.weight(1f),
-                        onClick = { selectedTab = 0 }
-                    )
-                    OverlayTabPill(
-                        label = "POIs",
-                        selected = selectedTab == 2,
-                        accentColor = TrailYellow,
-                        modifier = Modifier.weight(0.75f),
-                        onClick = { selectedTab = 2 }
-                    )
-                    OverlayTabPill(
-                        label = if (savedRegions.isNotEmpty()) "Offline (${savedRegions.size})" else "Offline",
-                        selected = selectedTab == 1,
-                        accentColor = TrailBlue,
-                        modifier = Modifier.weight(1f),
-                        onClick = { selectedTab = 1 }
-                    )
-                }
-            }
+                    // Explicit top spacer guarantees tab_switcher starts strictly inside the safe circular chord
+                    // even on short 4-item lists vertically centered by ScalingLazyColumn.
+                    if (layoutMetrics.isRound) {
+                        item(key = "top_round_inset") {
+                            Spacer(modifier = Modifier.height(layoutMetrics.overlayTopPaddingDp.dp))
+                        }
+                    }
 
-            if (selectedTab == 0) {
-                // --- TAB 1: GPX ROUTES ---
-                if (activeRouteName != null && remainingRouteStats != null) {
-                    item(key = "active_route_stats") {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(14.dp))
-                                .background(DarkSurface)
-                                .border(1.4.dp, TrailYellow, RoundedCornerShape(14.dp))
-                                .padding(horizontal = 10.dp, vertical = 6.5.dp),
-                            contentAlignment = Alignment.Center
+                    // Top tab switcher: [Routes] | [POIs] | [Maps] sized cleanly for small round chords
+                    item(key = "tab_switcher") {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            val kmStr = "%.1f".format(Locale.US, remainingRouteStats.first)
-                            Text(
-                                text = "▲ +${remainingRouteStats.second} m · $kmStr km left",
-                                color = TrailYellow,
-                                fontSize = 10.5.sp,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
+                            OverlayTabPill(
+                                label = "Routes",
+                                selected = pageTab == 0,
+                                accentColor = TrailGreen,
+                                isCompact = layoutMetrics.isCompactWatch,
+                                modifier = Modifier.weight(1f),
+                                onClick = { currentPage = OverlayPage.Routes }
+                            )
+                            OverlayTabPill(
+                                label = "POIs",
+                                selected = pageTab == 2,
+                                accentColor = TrailYellow,
+                                isCompact = layoutMetrics.isCompactWatch,
+                                modifier = Modifier.weight(0.78f),
+                                onClick = { currentPage = OverlayPage.Pois }
+                            )
+                            OverlayTabPill(
+                                label = "Maps",
+                                selected = pageTab == 1,
+                                accentColor = TrailBlue,
+                                isCompact = layoutMetrics.isCompactWatch,
+                                modifier = Modifier.weight(1f),
+                                onClick = {
+                                    pageListStates.remove(OverlayPage.MapsRoot)
+                                    currentPage = OverlayPage.MapsRoot
+                                }
                             )
                         }
                     }
-                }
 
-                item(key = "import_gpx_btn") {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(DarkSurface)
-                            .border(1.5.dp, TrailGreen, RoundedCornerShape(14.dp))
-                            .clickable { onImportGpx() }
-                            .padding(horizontal = 12.dp, vertical = 8.5.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = "+ Import GPX",
-                            color = TrailGreen,
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
-                }
-
-                if (files.isEmpty()) {
-                    item(key = "no_routes") {
-                        Text(
-                            text = "No saved routes",
-                            color = OutdoorTextSecondary,
-                            fontSize = 11.sp,
-                            modifier = Modifier.padding(vertical = 8.dp)
-                        )
-                    }
-                } else {
-                    items(files, key = { it.name }) { file ->
-                        val isSelected = activeRouteName == file.nameWithoutExtension
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(14.dp))
-                                .background(DarkSurface)
-                                .border(
-                                    width = if (isSelected) 1.6.dp else 1.2.dp,
-                                    color = if (isSelected) TrailGreen else DarkSurfaceVariant,
-                                    shape = RoundedCornerShape(14.dp)
-                                )
-                                .clickable { onSelectFile(file) }
-                                .padding(horizontal = 10.dp, vertical = 7.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Text(
-                                text = file.nameWithoutExtension.replace("_", " "),
-                                color = if (isSelected) TrailGreen else OutdoorTextPrimary,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
+                    // Active download progress / error cards live inside ScalingLazyColumn so they scale cleanly with the round bezel
+                    if (pageTab == 1 && isDownloading) {
+                        item(key = "active_download_banner") {
                             Box(
                                 modifier = Modifier
-                                    .size(28.dp)
-                                    .clip(CircleShape)
-                                    .background(AmoledBlack)
-                                    .border(1.2.dp, TrailRed, CircleShape)
-                                    .clickable { onDeleteFile(file) },
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(DarkSurface)
+                                    .border(1.6.dp, TrailYellow, RoundedCornerShape(14.dp))
+                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                val queueSuffix = if (queuedRegions.isNotEmpty()) " · +${queuedRegions.size}" else ""
+                                val dlLabel = if (!activeDownloadTitle.isNullOrBlank()) {
+                                    "⏳ $activeDownloadTitle ($offlineStatus)$queueSuffix"
+                                } else {
+                                    "⏳ Downloading ($offlineStatus)$queueSuffix"
+                                }
+                                Text(
+                                    text = dlLabel,
+                                    color = TrailYellow,
+                                    fontSize = 9.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    textAlign = TextAlign.Center,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                    if (pageTab == 1 && !downloadError.isNullOrBlank()) {
+                        item(key = "download_error_banner") {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(DarkSurface)
+                                    .border(1.4.dp, TrailRed, RoundedCornerShape(14.dp))
+                                    .padding(horizontal = 10.dp, vertical = 5.dp),
                                 contentAlignment = Alignment.Center
                             ) {
                                 Text(
-                                    text = "✕",
+                                    text = "⚠ $downloadError",
                                     color = TrailRed,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Bold
+                                    fontSize = 9.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    textAlign = TextAlign.Center,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
                         }
                     }
-                }
-            } else if (selectedTab == 2) {
-                // --- TAB 3: SURVIVAL RADAR (Nearest Water, Shelters, Saddles & Landmarks) ---
-                if (enrichedPois.isEmpty()) {
-                    item(key = "no_pois") {
-                        Text(
-                            text = "No offline POIs in this area yet",
-                            color = OutdoorTextSecondary,
-                            fontSize = 10.5.sp,
-                            modifier = Modifier.padding(vertical = 8.dp)
-                        )
-                    }
-                } else {
-                    if (nearestWater.isNotEmpty()) {
-                        item(key = "poi_water_header") {
-                            Text(
-                                text = "NEAREST WATER & SPRINGS",
-                                color = Color(0xFF00C8FF),
-                                fontSize = 9.sp,
-                                fontWeight = FontWeight.Bold,
-                                modifier = Modifier.padding(top = 2.dp)
-                            )
-                        }
-                        items(nearestWater, key = { "w_${it.first.label}_${it.first.lat}_${it.first.lon}" }) { (poi, distM, dir) ->
-                            SurvivalPoiRow(
-                                title = poi.label,
-                                distanceMeters = distM,
-                                cardinal = dir,
-                                accentColor = Color(0xFF00C8FF),
-                                onClick = { onSelectPoi(poi) }
-                            )
-                        }
-                    }
 
-                    if (nearestShelters.isNotEmpty()) {
-                        item(key = "poi_shelter_header") {
-                            Text(
-                                text = "NEAREST SHELTERS & PICNIC",
-                                color = TrailYellow,
-                                fontSize = 9.sp,
-                                fontWeight = FontWeight.Bold,
-                                modifier = Modifier.padding(top = 4.dp)
-                            )
-                        }
-                        items(nearestShelters, key = { "s_${it.first.category}_${it.first.label}_${it.first.lat}_${it.first.lon}" }) { (poi, distM, dir) ->
-                            SurvivalPoiRow(
-                                title = poi.label,
-                                distanceMeters = distM,
-                                cardinal = dir,
-                                accentColor = TrailYellow,
-                                onClick = { onSelectPoi(poi) }
-                            )
-                        }
-                    }
+                    when (page) {
+                        OverlayPage.Routes -> {
+                            // --- TAB 1: GPX ROUTES ---
+                            if (activeRouteName != null && remainingRouteStats != null) {
+                                item(key = "active_route_stats") {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(14.dp))
+                                            .background(DarkSurface)
+                                            .border(1.4.dp, TrailYellow, RoundedCornerShape(14.dp))
+                                            .padding(horizontal = 10.dp, vertical = 6.5.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        val kmStr = "%.1f".format(Locale.US, remainingRouteStats.first)
+                                        Text(
+                                            text = "▲ +${remainingRouteStats.second} m · $kmStr km left",
+                                            color = TrailYellow,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            textAlign = TextAlign.Center,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                            }
 
-                    if (nearestLandmarks.isNotEmpty()) {
-                        item(key = "poi_landmark_header") {
-                            Text(
-                                text = "VIEWPOINTS & LANDMARKS",
-                                color = TrailGreen,
-                                fontSize = 9.sp,
-                                fontWeight = FontWeight.Bold,
-                                modifier = Modifier.padding(top = 4.dp)
-                            )
-                        }
-                        items(nearestLandmarks, key = { "l_${it.first.category}_${it.first.label}_${it.first.lat}_${it.first.lon}" }) { (poi, distM, dir) ->
-                            SurvivalPoiRow(
-                                title = poi.label,
-                                distanceMeters = distM,
-                                cardinal = dir,
-                                accentColor = TrailGreen,
-                                onClick = { onSelectPoi(poi) }
-                            )
-                        }
-                    }
-                }
-            } else {
-                // --- TAB 2: OFFLINE MAPS (3-Level Drill-Down) ---
-                val activeContinent = selectedContinent
-                val activeCountry = selectedCountry
-
-                if (showSavedMaps) {
-                    // --- SAVED MAPS VIEW (Grouped by Country with Collapsible Sections) ---
-                    item(key = "back_from_saved") {
-                        BreadcrumbBackPill(
-                            label = "← Offline",
-                            onClick = { showSavedMaps = false }
-                        )
-                    }
-                    item(key = "saved_view_header") {
-                        Text(
-                            text = "SAVED ON WATCH (${savedRegions.size})",
-                            color = TrailGreen,
-                            fontSize = 9.5.sp,
-                            fontWeight = FontWeight.Bold,
-                            modifier = Modifier.padding(top = 2.dp)
-                        )
-                    }
-                    if (savedRegions.isEmpty()) {
-                        item(key = "no_saved_maps") {
-                            Text(
-                                text = "No offline maps saved yet",
-                                color = OutdoorTextSecondary,
-                                fontSize = 10.5.sp,
-                                modifier = Modifier.padding(vertical = 8.dp)
-                            )
-                        }
-                    } else {
-                        val singleCountry = savedGroupedByCountry.size == 1
-                        savedGroupedByCountry.forEach { (countryName, countryRegions) ->
-                            val isExpanded = singleCountry || countryName in expandedSavedCountries
-                            if (singleCountry) {
-                                item(key = "saved_hdr_$countryName") {
+                            item(key = "import_gpx_btn") {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .background(DarkSurface)
+                                        .border(1.5.dp, TrailGreen, RoundedCornerShape(14.dp))
+                                        .clickable { onImportGpx() }
+                                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
                                     Text(
-                                        text = countryName.uppercase(),
+                                        text = "+ Import GPX",
                                         color = TrailGreen,
-                                        fontSize = 9.sp,
+                                        fontSize = 11.sp,
                                         fontWeight = FontWeight.Bold,
-                                        modifier = Modifier.padding(top = 2.dp)
+                                        textAlign = TextAlign.Center,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+
+                            if (files.isEmpty()) {
+                                item(key = "no_routes") {
+                                    Text(
+                                        text = "No saved routes",
+                                        color = OutdoorTextSecondary,
+                                        fontSize = 10.5.sp,
+                                        textAlign = TextAlign.Center,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(vertical = 8.dp)
                                     )
                                 }
                             } else {
-                                item(key = "saved_grp_$countryName") {
+                                items(files, key = { it.name }) { file ->
+                                    val isSelected = activeRouteName == file.nameWithoutExtension
                                     Row(
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .clip(RoundedCornerShape(14.dp))
                                             .background(DarkSurface)
                                             .border(
-                                                width = 1.2.dp,
-                                                color = TrailGreen.copy(alpha = 0.85f),
+                                                width = if (isSelected) 1.6.dp else 1.2.dp,
+                                                color = if (isSelected) TrailGreen else DarkSurfaceVariant,
                                                 shape = RoundedCornerShape(14.dp)
                                             )
-                                            .clickable {
-                                                expandedSavedCountries = if (countryName in expandedSavedCountries) {
-                                                    expandedSavedCountries - countryName
-                                                } else {
-                                                    expandedSavedCountries + countryName
-                                                }
-                                            }
+                                            .clickable { onSelectFile(file) }
                                             .padding(horizontal = 10.dp, vertical = 7.dp),
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.SpaceBetween
                                     ) {
                                         Text(
-                                            text = "${if (isExpanded) "▾" else "▸"} $countryName (${countryRegions.size})",
-                                            color = OutdoorTextPrimary,
+                                            text = file.nameWithoutExtension.replace("_", " "),
+                                            color = if (isSelected) TrailGreen else OutdoorTextPrimary,
                                             fontSize = 11.sp,
                                             fontWeight = FontWeight.Bold,
                                             maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f)
                                         )
-                                        Text(
-                                            text = if (isExpanded) "Hide" else "Show",
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Box(
+                                            modifier = Modifier
+                                                .size(28.dp)
+                                                .clip(CircleShape)
+                                                .background(AmoledBlack)
+                                                .border(1.2.dp, TrailRed, CircleShape)
+                                                .clickable { onDeleteFile(file) },
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Text(
+                                                text = "✕",
+                                                color = TrailRed,
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                maxLines = 1,
+                                                softWrap = false
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        OverlayPage.Pois -> {
+                            // --- TAB 3: SURVIVAL RADAR (Nearest Water, Shelters, Saddles & Landmarks) ---
+                            if (enrichedPois.isEmpty()) {
+                                item(key = "no_pois") {
+                                    Text(
+                                        text = "No offline POIs in this area yet",
+                                        color = OutdoorTextSecondary,
+                                        fontSize = 10.5.sp,
+                                        textAlign = TextAlign.Center,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(vertical = 8.dp)
+                                    )
+                                }
+                            } else {
+                                if (nearestWater.isNotEmpty()) {
+                                    item(key = "poi_water_header") {
+                                        OverlaySectionHeader(
+                                            text = "NEAREST WATER & SPRINGS",
+                                            color = Color(0xFF00C8FF)
+                                        )
+                                    }
+                                    items(nearestWater, key = { "w_${it.first.label}_${it.first.lat}_${it.first.lon}" }) { (poi, distM, dir) ->
+                                        SurvivalPoiRow(
+                                            title = poi.label,
+                                            distanceMeters = distM,
+                                            cardinal = dir,
+                                            accentColor = Color(0xFF00C8FF),
+                                            onClick = { onSelectPoi(poi) }
+                                        )
+                                    }
+                                }
+
+                                if (nearestShelters.isNotEmpty()) {
+                                    item(key = "poi_shelter_header") {
+                                        OverlaySectionHeader(
+                                            text = "NEAREST SHELTERS & PICNIC",
+                                            color = TrailYellow,
+                                            topPadding = 4.dp
+                                        )
+                                    }
+                                    items(nearestShelters, key = { "s_${it.first.category}_${it.first.label}_${it.first.lat}_${it.first.lon}" }) { (poi, distM, dir) ->
+                                        SurvivalPoiRow(
+                                            title = poi.label,
+                                            distanceMeters = distM,
+                                            cardinal = dir,
+                                            accentColor = TrailYellow,
+                                            onClick = { onSelectPoi(poi) }
+                                        )
+                                    }
+                                }
+
+                                if (nearestLandmarks.isNotEmpty()) {
+                                    item(key = "poi_landmark_header") {
+                                        OverlaySectionHeader(
+                                            text = "VIEWPOINTS & LANDMARKS",
                                             color = TrailGreen,
-                                            fontSize = 9.sp,
-                                            fontWeight = FontWeight.Bold
+                                            topPadding = 4.dp
+                                        )
+                                    }
+                                    items(nearestLandmarks, key = { "l_${it.first.category}_${it.first.label}_${it.first.lat}_${it.first.lon}" }) { (poi, distM, dir) ->
+                                        SurvivalPoiRow(
+                                            title = poi.label,
+                                            distanceMeters = distM,
+                                            cardinal = dir,
+                                            accentColor = TrailGreen,
+                                            onClick = { onSelectPoi(poi) }
                                         )
                                     }
                                 }
                             }
-                            if (isExpanded) {
-                                items(countryRegions, key = { "saved_${it.id}" }) { region ->
-                                    SavedRegionRow(
-                                        region = region,
-                                        onSelect = { onSelectOfflineRegion(region) },
-                                        onDelete = { onDeleteOfflineRegion(region) }
+                        }
+
+                        OverlayPage.MapsSaved -> {
+                            // --- SAVED MAPS VIEW (Grouped by Country with Collapsible Sections) ---
+                            item(key = "saved_view_header") {
+                                OverlaySectionHeader(
+                                    text = "SAVED ON WATCH (${savedRegions.size})",
+                                    color = TrailGreen
+                                )
+                            }
+                            if (savedRegions.isEmpty()) {
+                                item(key = "no_saved_maps") {
+                                    Text(
+                                        text = "No offline maps saved yet",
+                                        color = OutdoorTextSecondary,
+                                        fontSize = 10.5.sp,
+                                        textAlign = TextAlign.Center,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(vertical = 8.dp)
+                                    )
+                                }
+                            } else {
+                                val singleCountry = savedGroupedByCountry.size == 1
+                                savedGroupedByCountry.forEach { (countryName, countryRegions) ->
+                                    val isExpanded = singleCountry || countryName in expandedSavedCountries
+                                    if (singleCountry) {
+                                        item(key = "saved_hdr_$countryName") {
+                                            OverlaySectionHeader(
+                                                text = countryName.uppercase(),
+                                                color = TrailGreen
+                                            )
+                                        }
+                                    } else {
+                                        item(key = "saved_grp_$countryName") {
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .clip(RoundedCornerShape(14.dp))
+                                                    .background(DarkSurface)
+                                                    .border(
+                                                        width = 1.2.dp,
+                                                        color = TrailGreen.copy(alpha = 0.85f),
+                                                        shape = RoundedCornerShape(14.dp)
+                                                    )
+                                                    .clickable {
+                                                        expandedSavedCountries = if (countryName in expandedSavedCountries) {
+                                                            expandedSavedCountries - countryName
+                                                        } else {
+                                                            expandedSavedCountries + countryName
+                                                        }
+                                                    }
+                                                    .padding(horizontal = 10.dp, vertical = 7.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.SpaceBetween
+                                            ) {
+                                                Text(
+                                                    text = "${if (isExpanded) "▾" else "▸"} $countryName (${countryRegions.size})",
+                                                    color = OutdoorTextPrimary,
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    modifier = Modifier.weight(1f)
+                                                )
+                                                Spacer(modifier = Modifier.width(6.dp))
+                                                Text(
+                                                    text = if (isExpanded) "Hide" else "Show",
+                                                    color = TrailGreen,
+                                                    fontSize = 9.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    maxLines = 1,
+                                                    softWrap = false
+                                                )
+                                            }
+                                        }
+                                    }
+                                    if (isExpanded) {
+                                        items(countryRegions, key = { "saved_${it.id}" }) { region ->
+                                            SavedRegionRow(
+                                                region = region,
+                                                onSelect = { onSelectOfflineRegion(region) },
+                                                onDelete = { onDeleteOfflineRegion(region) }
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        OverlayPage.MapsRoot -> {
+                            // --- LEVEL 0: OFFLINE ROOT (Nearby + Saved Folder + Continents) ---
+                            if (nearbyRegions.isNotEmpty()) {
+                                item(key = "nearby_header") {
+                                    OverlaySectionHeader(
+                                        text = "NEARBY BY GPS",
+                                        color = TrailYellow
+                                    )
+                                }
+                                items(nearbyRegions, key = { "nearby_${it.first.id}" }) { (preset, distKm) ->
+                                    val isActiveDl = isDownloading && preset.title == activeDownloadTitle
+                                    val isQueued = preset.id in queuedIds
+                                    OfflinePresetRow(
+                                        preset = preset,
+                                        subtitleOverride = "~$distKm km · ${preset.subtitle}",
+                                        isSaved = false,
+                                        isQueued = isQueued,
+                                        isActiveDownload = isActiveDl,
+                                        accentColor = TrailYellow,
+                                        onClick = {
+                                            if (isQueued) {
+                                                OfflineRegionHelper.removeFromDownloadQueue(preset.id)
+                                            } else if (!isActiveDl) {
+                                                onDownloadPresetRegion(preset)
+                                            }
+                                        }
                                     )
                                 }
                             }
-                        }
-                    }
-                } else if (activeContinent == null) {
-                    // --- LEVEL 0: OFFLINE ROOT (Nearby + Saved Folder + Continents) ---
-                    if (nearbyRegions.isNotEmpty()) {
-                        item(key = "nearby_header") {
-                            Text(
-                                text = "NEARBY BY GPS",
-                                color = TrailYellow,
-                                fontSize = 9.sp,
-                                fontWeight = FontWeight.Bold,
-                                modifier = Modifier.padding(top = 2.dp)
-                            )
-                        }
-                        items(nearbyRegions, key = { "nearby_${it.first.id}" }) { (preset, distKm) ->
-                            val isActiveDl = isDownloading && preset.title == activeDownloadTitle
-                            val isQueued = preset.id in queuedIds
-                            OfflinePresetRow(
-                                preset = preset,
-                                subtitleOverride = "~$distKm km · ${preset.subtitle}",
-                                isSaved = false,
-                                isQueued = isQueued,
-                                isActiveDownload = isActiveDl,
-                                accentColor = TrailYellow,
-                                onClick = {
-                                    if (isQueued) {
-                                        OfflineRegionHelper.removeFromDownloadQueue(preset.id)
-                                    } else if (!isActiveDl) {
-                                        onDownloadPresetRegion(preset)
+
+                            item(key = "saved_header") {
+                                OverlaySectionHeader(
+                                    text = "SAVED ON WATCH (${savedRegions.size})",
+                                    color = TrailGreen,
+                                    topPadding = 4.dp
+                                )
+                            }
+
+                            item(key = "saved_folder") {
+                                DrillDownFolderRow(
+                                    title = "✓ Saved Maps (${savedRegions.size})",
+                                    subtitle = savedSummary,
+                                    accentColor = TrailGreen,
+                                    onClick = {
+                                        if (savedRegions.isNotEmpty()) {
+                                            currentPage = OverlayPage.MapsSaved
+                                        }
                                     }
+                                )
+                            }
+
+                            item(key = "continents_header") {
+                                OverlaySectionHeader(
+                                    text = "BROWSE CATALOG (${catalogRegions.size})",
+                                    color = TrailBlue,
+                                    topPadding = 6.dp
+                                )
+                            }
+
+                            items(continentRows, key = { "cont_${it.name}" }) { row ->
+                                val savedInfo = if (row.savedCount > 0) " · ${row.savedCount} saved" else ""
+                                DrillDownFolderRow(
+                                    title = row.name,
+                                    subtitle = "${row.countryCount} countries · ${row.regionCount} regions$savedInfo",
+                                    onClick = {
+                                        currentPage = OverlayPage.MapsContinent(row.name)
+                                    }
+                                )
+                            }
+                        }
+
+                        is OverlayPage.MapsContinent -> {
+                            // --- LEVEL 1: CONTINENT -> COUNTRIES ---
+                            item(key = "continent_title") {
+                                OverlaySectionHeader(
+                                    text = page.continentName.uppercase(),
+                                    color = TrailBlue
+                                )
+                            }
+
+                            items(countryRows, key = { "country_${it.name}" }) { row ->
+                                val sub = if (row.savedCount > 0) {
+                                    "${row.regionCount} regions · ${row.savedCount} saved"
+                                } else {
+                                    "${row.regionCount} regions"
                                 }
-                            )
+                                DrillDownFolderRow(
+                                    title = row.name,
+                                    subtitle = sub,
+                                    onClick = {
+                                        currentPage = OverlayPage.MapsCountry(
+                                            continentName = page.continentName,
+                                            countryName = row.name
+                                        )
+                                    }
+                                )
+                            }
+                        }
+
+                        is OverlayPage.MapsCountry -> {
+                            // --- LEVEL 2: COUNTRY -> REGIONS ---
+                            item(key = "country_title") {
+                                OverlaySectionHeader(
+                                    text = page.countryName.uppercase(),
+                                    color = TrailBlue
+                                )
+                            }
+
+                            items(regionsInCountry, key = { "reg_${it.id}" }) { preset ->
+                                val existingSaved = savedByTitle[preset.title]
+                                val isActiveDl = isDownloading && preset.title == activeDownloadTitle
+                                val isQueued = preset.id in queuedIds
+                                OfflinePresetRow(
+                                    preset = preset,
+                                    subtitleOverride = null,
+                                    isSaved = existingSaved != null,
+                                    isQueued = isQueued,
+                                    isActiveDownload = isActiveDl,
+                                    accentColor = if (existingSaved != null) TrailGreen else TrailBlue,
+                                    onClick = {
+                                        when {
+                                            existingSaved != null -> onSelectOfflineRegion(existingSaved)
+                                            isQueued -> OfflineRegionHelper.removeFromDownloadQueue(preset.id)
+                                            !isActiveDl -> onDownloadPresetRegion(preset)
+                                        }
+                                    }
+                                )
+                            }
                         }
                     }
 
-                    item(key = "saved_header") {
-                        Text(
-                            text = "SAVED ON WATCH (${savedRegions.size})",
-                            color = TrailGreen,
-                            fontSize = 9.sp,
-                            fontWeight = FontWeight.Bold,
-                            modifier = Modifier.padding(top = 4.dp)
-                        )
-                    }
-
-                    item(key = "saved_folder") {
-                        val savedSummary = if (savedRegions.isEmpty()) {
-                            "No offline maps saved yet"
-                        } else {
-                            savedGroupedByCountry.joinToString(", ") { "${it.key} (${it.value.size})" }
+                    if (page is OverlayPage.Routes && activeRouteName != null) {
+                        item(key = "clear_active_route") {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 4.dp)
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(DarkSurface)
+                                    .border(1.5.dp, TrailYellow, RoundedCornerShape(14.dp))
+                                    .clickable { onRemoveActiveRoute() }
+                                    .padding(horizontal = 10.dp, vertical = 7.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "Clear GPX",
+                                    color = TrailYellow,
+                                    fontSize = if (layoutMetrics.isCompactWatch) 10.sp else 10.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         }
-                        DrillDownFolderRow(
-                            title = "✓ Saved Maps (${savedRegions.size})",
-                            subtitle = savedSummary,
-                            accentColor = TrailGreen,
-                            onClick = {
-                                if (savedRegions.isNotEmpty()) {
-                                    showSavedMaps = true
-                                }
-                            }
-                        )
                     }
 
-                    item(key = "continents_header") {
-                        Text(
-                            text = "BROWSE CATALOG (${catalogRegions.size})",
-                            color = TrailBlue,
-                            fontSize = 9.sp,
-                            fontWeight = FontWeight.Bold,
-                            modifier = Modifier.padding(top = 6.dp)
-                        )
-                    }
-
-                    items(regionsByContinent, key = { "cont_${it.first}" }) { (continentName, contRegions) ->
-                        val countryCount = contRegions.map { it.countryName }.distinct().size
-                        val savedInCont = contRegions.count { it.title in savedByTitle }
-                        val savedInfo = if (savedInCont > 0) " · $savedInCont saved" else ""
-                        DrillDownFolderRow(
-                            title = continentName,
-                            subtitle = "$countryCount countries · ${contRegions.size} regions$savedInfo",
-                            onClick = {
-                                selectedContinent = continentName
-                                selectedCountry = null
-                            }
-                        )
-                    }
-                } else if (activeCountry == null) {
-                    // --- LEVEL 1: CONTINENT -> COUNTRIES ---
-                    item(key = "back_to_continents") {
-                        BreadcrumbBackPill(
-                            label = "← All Continents",
-                            onClick = { selectedContinent = null }
-                        )
-                    }
-                    item(key = "continent_title") {
-                        Text(
-                            text = activeContinent.uppercase(),
-                            color = TrailBlue,
-                            fontSize = 9.5.sp,
-                            fontWeight = FontWeight.Bold,
-                            modifier = Modifier.padding(top = 2.dp)
-                        )
-                    }
-
-                    val countriesInContinent = catalogRegions
-                        .filter { it.continent == activeContinent }
-                        .groupBy { it.countryName }
-                        .entries
-                        .toList()
-
-                    items(countriesInContinent, key = { "country_${it.key}" }) { (countryName, cRegions) ->
-                        val savedInCountry = cRegions.count { it.title in savedByTitle }
-                        val sub = if (savedInCountry > 0) {
-                            "${cRegions.size} regions · $savedInCountry saved"
-                        } else {
-                            "${cRegions.size} regions"
+                    if (layoutMetrics.isRound) {
+                        item(key = "bottom_round_inset") {
+                            val bottomSpacerDp = (layoutMetrics.overlayBottomPaddingDp - 32).coerceAtLeast(16)
+                            Spacer(modifier = Modifier.height(bottomSpacerDp.dp))
                         }
-                        DrillDownFolderRow(
-                            title = countryName,
-                            subtitle = sub,
-                            onClick = { selectedCountry = countryName }
-                        )
-                    }
-                } else {
-                    // --- LEVEL 2: COUNTRY -> REGIONS ---
-                    item(key = "back_to_countries") {
-                        BreadcrumbBackPill(
-                            label = "← $activeContinent",
-                            onClick = { selectedCountry = null }
-                        )
-                    }
-                    item(key = "country_title") {
-                        Text(
-                            text = activeCountry.uppercase(),
-                            color = TrailBlue,
-                            fontSize = 9.5.sp,
-                            fontWeight = FontWeight.Bold,
-                            modifier = Modifier.padding(top = 2.dp)
-                        )
-                    }
-
-                    val regionsInCountry = catalogRegions.filter { it.countryName == activeCountry }
-
-                    items(regionsInCountry, key = { "reg_${it.id}" }) { preset ->
-                        val existingSaved = savedByTitle[preset.title]
-                        val isActiveDl = isDownloading && preset.title == activeDownloadTitle
-                        val isQueued = preset.id in queuedIds
-                        OfflinePresetRow(
-                            preset = preset,
-                            subtitleOverride = null,
-                            isSaved = existingSaved != null,
-                            isQueued = isQueued,
-                            isActiveDownload = isActiveDl,
-                            accentColor = if (existingSaved != null) TrailGreen else TrailBlue,
-                            onClick = {
-                                when {
-                                    existingSaved != null -> onSelectOfflineRegion(existingSaved)
-                                    isQueued -> OfflineRegionHelper.removeFromDownloadQueue(preset.id)
-                                    !isActiveDl -> onDownloadPresetRegion(preset)
-                                }
-                            }
-                        )
                     }
                 }
             }
-
-            item(key = "bottom_actions") {
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.padding(top = 4.dp)
-                ) {
-                    if (selectedTab == 0 && activeRouteName != null) {
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(14.dp))
-                                .background(DarkSurface)
-                                .border(1.5.dp, TrailYellow, RoundedCornerShape(14.dp))
-                                .clickable { onRemoveActiveRoute() }
-                                .padding(horizontal = 12.dp, vertical = 7.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = "Clear route",
-                                color = TrailYellow,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
-                    }
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(DarkSurface)
-                            .border(1.5.dp, OutdoorTextSecondary, RoundedCornerShape(14.dp))
-                            .clickable { stepBackOrDismiss() }
-                            .padding(horizontal = 18.dp, vertical = 7.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        val backLabel = if (
-                            selectedTab == 1 && (showSavedMaps || selectedCountry != null || selectedContinent != null)
-                        ) {
-                            "← Up"
-                        } else {
-                            "Close"
-                        }
-                        Text(
-                            text = backLabel,
-                            color = OutdoorTextPrimary,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
-                }
-            }
-        }
         }
     }
+
+    val parentPage = currentPage.parentPage()
+    key(currentPage) {
+        val swipeState = rememberSwipeToDismissBoxState(
+            animationSpec = tween(durationMillis = 160, easing = FastOutSlowInEasing)
+        )
+        LaunchedEffect(swipeState.currentValue) {
+            if (swipeState.currentValue == SwipeToDismissValue.Dismissed) {
+                stepBackOrDismiss()
+            }
+        }
+
+        BasicSwipeToDismissBox(
+            state = swipeState,
+            backgroundKey = parentPage ?: "live_map_backdrop",
+            contentKey = currentPage,
+            modifier = Modifier.fillMaxSize()
+        ) { isBackground ->
+            if (isBackground) {
+                if (parentPage != null) {
+                    renderOverlayPage(parentPage, false)
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(Color.Transparent)
+                    )
+                }
+            } else {
+                renderOverlayPage(currentPage, true)
+            }
+        }
+    }
+}
+
+@Composable
+private fun OverlaySectionHeader(
+    text: String,
+    color: Color,
+    topPadding: Dp = 2.dp
+) {
+    Text(
+        text = text,
+        color = color,
+        fontSize = 9.sp,
+        fontWeight = FontWeight.Bold,
+        textAlign = TextAlign.Center,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = topPadding)
+    )
 }
 
 @Composable
@@ -1544,6 +1790,7 @@ private fun OverlayTabPill(
     label: String,
     selected: Boolean,
     accentColor: Color,
+    isCompact: Boolean,
     modifier: Modifier = Modifier,
     onClick: () -> Unit
 ) {
@@ -1563,36 +1810,10 @@ private fun OverlayTabPill(
         Text(
             text = label,
             color = if (selected) accentColor else OutdoorTextSecondary,
-            fontSize = 9.5.sp,
+            fontSize = if (isCompact) 9.sp else 9.5.sp,
             fontWeight = FontWeight.Bold,
             maxLines = 1,
             softWrap = false,
-            overflow = TextOverflow.Ellipsis
-        )
-    }
-}
-
-@Composable
-private fun BreadcrumbBackPill(
-    label: String,
-    onClick: () -> Unit
-) {
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
-            .background(AmoledBlack)
-            .border(1.2.dp, OutdoorTextSecondary, RoundedCornerShape(12.dp))
-            .clickable { onClick() }
-            .padding(horizontal = 10.dp, vertical = 5.5.dp),
-        contentAlignment = Alignment.CenterStart
-    ) {
-        Text(
-            text = label,
-            color = OutdoorTextPrimary,
-            fontSize = 10.sp,
-            fontWeight = FontWeight.Bold,
-            maxLines = 1,
             overflow = TextOverflow.Ellipsis
         )
     }
@@ -1877,7 +2098,10 @@ private fun KctTrailBlazeBadge(stripeColor: Color) {
  * wrist rotations never recompose the surrounding [MapScreen].
  */
 @Composable
-private fun CompassCardinalText(azimuthFlow: StateFlow<Float>) {
+private fun CompassCardinalText(
+    azimuthFlow: StateFlow<Float>,
+    fontSize: TextUnit = 10.sp
+) {
     val cardinal by remember(azimuthFlow) {
         azimuthFlow
             .map { formatCompassCardinal(it) }
@@ -1886,8 +2110,92 @@ private fun CompassCardinalText(azimuthFlow: StateFlow<Float>) {
     Text(
         text = cardinal,
         color = TrailYellow,
-        fontSize = 10.sp,
-        fontWeight = FontWeight.Bold
+        fontSize = fontSize,
+        fontWeight = FontWeight.Bold,
+        maxLines = 1,
+        softWrap = false
+    )
+}
+
+/**
+ * Circular-bezel-safe layout dimensions for Wear OS round and square displays.
+ * Guarantees every HUD control, status pill, banner, and overlay list item stays strictly
+ * inside the physical circular screen chord from 192 dp (Small Round) through 240+ dp.
+ */
+internal data class RoundWatchLayoutMetrics(
+    val isRound: Boolean,
+    val isCompactWatch: Boolean,
+    val topPillTopPaddingDp: Int,
+    val topPillMaxWidthDp: Int,
+    val subPillTopPaddingDp: Int,
+    val subPillMaxWidthDp: Int,
+    val buttonSizeDp: Int,
+    val sideButtonInsetDp: Int,
+    val bottomBarPaddingDp: Int,
+    val bottomBarSpacingDp: Int,
+    val bottomBannerPaddingDp: Int,
+    val bottomBannerMaxWidthDp: Int,
+    val overlayHorizontalPaddingDp: Int,
+    val overlayTopPaddingDp: Int,
+    val overlayBottomPaddingDp: Int,
+    val overlayItemSpacingDp: Int
+)
+
+/**
+ * Computes round-watch-safe insets and width caps proportional to display diameter.
+ */
+internal fun computeRoundWatchLayoutMetrics(
+    screenWidthDp: Int,
+    isRound: Boolean
+): RoundWatchLayoutMetrics {
+    val safeWidth = screenWidthDp.coerceAtLeast(160)
+    val isCompact = safeWidth <= 205
+    val buttonSizeDp = if (isCompact) 36 else 38
+    val bottomBarSpacingDp = if (isCompact) 14 else 18
+    val overlayItemSpacingDp = if (isCompact) 5 else 6
+
+    if (!isRound) {
+        val bottomBarPaddingDp = 10
+        val squareMaxWidth = (safeWidth - 16).coerceAtLeast(120)
+        return RoundWatchLayoutMetrics(
+            isRound = false,
+            isCompactWatch = isCompact,
+            topPillTopPaddingDp = 6,
+            topPillMaxWidthDp = squareMaxWidth,
+            subPillTopPaddingDp = 30,
+            subPillMaxWidthDp = squareMaxWidth,
+            buttonSizeDp = buttonSizeDp,
+            sideButtonInsetDp = 8,
+            bottomBarPaddingDp = bottomBarPaddingDp,
+            bottomBarSpacingDp = bottomBarSpacingDp,
+            bottomBannerPaddingDp = bottomBarPaddingDp + buttonSizeDp + 4,
+            bottomBannerMaxWidthDp = squareMaxWidth,
+            overlayHorizontalPaddingDp = 10,
+            overlayTopPaddingDp = 12,
+            overlayBottomPaddingDp = 16,
+            overlayItemSpacingDp = overlayItemSpacingDp
+        )
+    }
+
+    val topPillTopPaddingDp = (safeWidth * 0.085f).roundToInt().coerceAtLeast(16)
+    val bottomBarPaddingDp = if (isCompact) 15 else 16
+    return RoundWatchLayoutMetrics(
+        isRound = true,
+        isCompactWatch = isCompact,
+        topPillTopPaddingDp = topPillTopPaddingDp,
+        topPillMaxWidthDp = (safeWidth * 0.54f).roundToInt(),
+        subPillTopPaddingDp = topPillTopPaddingDp + 24,
+        subPillMaxWidthDp = (safeWidth * 0.68f).roundToInt(),
+        buttonSizeDp = buttonSizeDp,
+        sideButtonInsetDp = 10,
+        bottomBarPaddingDp = bottomBarPaddingDp,
+        bottomBarSpacingDp = bottomBarSpacingDp,
+        bottomBannerPaddingDp = bottomBarPaddingDp + buttonSizeDp + 3,
+        bottomBannerMaxWidthDp = (safeWidth * 0.68f).roundToInt(),
+        overlayHorizontalPaddingDp = (safeWidth * 0.12f).roundToInt().coerceAtLeast(22),
+        overlayTopPaddingDp = (safeWidth * 0.22f).roundToInt().coerceAtLeast(42),
+        overlayBottomPaddingDp = (safeWidth * 0.25f).roundToInt().coerceAtLeast(48),
+        overlayItemSpacingDp = overlayItemSpacingDp
     )
 }
 
@@ -1895,9 +2203,8 @@ private fun CompassCardinalText(azimuthFlow: StateFlow<Float>) {
  * Converts an azimuth in degrees (0..360) to an 8-wind cardinal direction abbreviation (N, NE, E, SE, S, SW, W, NW).
  */
 internal fun formatCompassCardinal(azimuthDeg: Float): String {
-    val directions = arrayOf("N", "NE", "E", "SE", "S", "SW", "W", "NW")
     val index = ((azimuthDeg + 22.5f) / 45.0f).toInt() and 7
-    return directions[index]
+    return CARDINAL_DIRECTIONS[index]
 }
 
 /**

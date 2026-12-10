@@ -7,6 +7,7 @@ import android.content.pm.PackageManager
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -42,6 +43,7 @@ class LiveGpsManager(
         private set
     private var lastStrictFixElapsedRealtimeNs = 0L
     private var lastHardwareGpsElapsedRealtimeNs = 0L
+    private var lastHardwareGpsAccuracyMeters = Float.MAX_VALUE
     private var consecutiveAccurateFusedFixes = 0
     private var currentLocTokenSource: CancellationTokenSource? = null
 
@@ -58,6 +60,7 @@ class LiveGpsManager(
     private val hardwareGpsListener = LocationListener { location ->
         if (!isRunning) return@LocationListener
         lastHardwareGpsElapsedRealtimeNs = SystemClock.elapsedRealtimeNanos()
+        lastHardwareGpsAccuracyMeters = if (location.hasAccuracy()) location.accuracy else Float.MAX_VALUE
         if (location.hasAccuracy() && location.accuracy <= FOREST_SAT_ACCURACY_METERS) {
             lastStrictFixElapsedRealtimeNs = lastHardwareGpsElapsedRealtimeNs
         }
@@ -86,7 +89,11 @@ class LiveGpsManager(
                             disableWatchHardwareGps()
                         }
                     }
-                    processLocation(location, isDirectWatchSatellite = isEchoFromWatchHwGps)
+                    // Do not let a coarser phone/network fused fix degrade a fresher, sharper watch GNSS lock
+                    val isWorseThanRecentHwGps = isEchoFromWatchHwGps && acc > lastHardwareGpsAccuracyMeters + 1.5f
+                    if (!isWorseThanRecentHwGps) {
+                        processLocation(location, isDirectWatchSatellite = isEchoFromWatchHwGps)
+                    }
                 } else {
                     consecutiveAccurateFusedFixes = 0
                     enableWatchHardwareGps()
@@ -253,10 +260,12 @@ class LiveGpsManager(
         try {
             val lm = locationManager
             if (lm != null && lm.allProviders.contains(LocationManager.GPS_PROVIDER)) {
+                // minDistance = 0f while the screen is interactive lets stationary GNSS lock refine
+                // continuously (e.g. 20 m -> 8 m -> 3 m) even when coordinates stay within 0.5 m.
                 lm.requestLocationUpdates(
                     LocationManager.GPS_PROVIDER,
                     1000L,
-                    0.5f,
+                    0f,
                     hardwareGpsListener,
                     Looper.getMainLooper()
                 )
@@ -272,6 +281,7 @@ class LiveGpsManager(
         } catch (_: Exception) {
         }
         isWatchHardwareGpsActive = false
+        lastHardwareGpsAccuracyMeters = Float.MAX_VALUE
     }
 
     private fun isLocationFreshAndAccurate(
@@ -323,7 +333,8 @@ class LiveGpsManager(
                 altitudeMeters = mslAlt,
                 timestampMillis = location.time,
                 accuracyMeters = location.accuracy,
-                speedMps = if (location.hasSpeed()) location.speed else null
+                speedMps = if (location.hasSpeed()) location.speed else null,
+                bearingDegrees = extractReliableBearingDegrees(location)
             )
         )
     }
@@ -333,5 +344,20 @@ class LiveGpsManager(
         const val STRICT_ACCURACY_METERS = 10.0f
         /** Valid satellite lock accuracy threshold under dense forest canopy or steep valleys (up to 20 m). */
         const val FOREST_SAT_ACCURACY_METERS = 20.0f
+        /** Maximum acceptable bearing uncertainty (degrees) before trusting satellite course heading. */
+        internal const val MAX_RELIABLE_BEARING_ACCURACY_DEG = 45.0f
+
+        internal fun extractReliableBearingDegrees(location: Location): Float? {
+            if (!location.hasBearing()) return null
+            val bearing = location.bearing
+            if (!bearing.isFinite()) return null
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                location.hasBearingAccuracy() &&
+                location.bearingAccuracyDegrees > MAX_RELIABLE_BEARING_ACCURACY_DEG
+            ) {
+                return null
+            }
+            return ((bearing % 360f) + 360f) % 360f
+        }
     }
 }

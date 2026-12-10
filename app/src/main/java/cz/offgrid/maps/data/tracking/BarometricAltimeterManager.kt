@@ -78,7 +78,8 @@ class BarometricAltimeterManager(
         smoothedBaroAltitude = null
         lastUpdateMillis = 0L
         pressureSensor?.let {
-            sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_NORMAL)
+            val maxReportLatencyUs = resolveReportLatencyUs(isTrackingOwner)
+            sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_NORMAL, maxReportLatencyUs)
         }
     }
 
@@ -242,6 +243,11 @@ class BarometricAltimeterManager(
         private const val KEY_BARO_OFFSET = "baro_calibration_offset_m"
         private const val KEY_LAST_MSL_ALT = "last_calibrated_msl_alt_m"
         private const val KEY_CALIBRATION_TIME_MS = "baro_calibration_time_ms"
+        internal const val BACKGROUND_BARO_FIFO_LATENCY_US = 3_000_000
+
+        internal fun resolveReportLatencyUs(isTrackingOwner: Boolean): Int {
+            return if (isTrackingOwner) BACKGROUND_BARO_FIFO_LATENCY_US else 0
+        }
 
         internal fun shouldPersistCalibration(
             lastOffsetMeters: Double,

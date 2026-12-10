@@ -472,4 +472,37 @@ class TrackingManagerTest {
         assertEquals("Tiny ~7 m GPS jitter must stay in the same quantization bucket", a, jitter)
         assertTrue("Moving ~110 m must advance to a new bucket", a != moved100m)
     }
+
+    @Test
+    fun addPoint_rejectsStationaryMultipathDegradationWithin20Seconds() {
+        val t0 = 1_700_000_000_000L
+        TrackingManager.addPoint(
+            TrackPoint(49.1900, 16.6100, timestampMillis = t0, accuracyMeters = 4.0f, speedMps = 0.0f)
+        )
+        // 15 s later (past the 8 s guard), a 16 m stationary multipath spike arrives -> must be rejected
+        TrackingManager.addPoint(
+            TrackPoint(49.1902, 16.6102, timestampMillis = t0 + 15_000L, accuracyMeters = 16.0f, speedMps = 0.2f)
+        )
+        assertEquals(49.1900, TrackingManager.currentLocation.value!!.latitude, 0.00001)
+    }
+
+    @Test
+    fun addPoint_dampensStationaryIndoorCoarseJitterAndSnapsOnSharpOutdoorLock() {
+        val t0 = 1_700_000_000_000L
+        // Two coarse indoor fixes (~11 m apart, both 18 m uncertainty) -> blended smoothly instead of full jump
+        TrackingManager.addPoint(
+            TrackPoint(49.19000, 16.61000, timestampMillis = t0, accuracyMeters = 18.0f, speedMps = 0.0f)
+        )
+        TrackingManager.addPoint(
+            TrackPoint(49.19010, 16.61000, timestampMillis = t0 + 2_000L, accuracyMeters = 18.0f, speedMps = 0.0f)
+        )
+        val dampedLat = TrackingManager.currentLocation.value!!.latitude
+        assertEquals("Equal-variance stationary coarse fixes should average smoothly", 49.19005, dampedLat, 0.00001)
+
+        // Stepping outside: crisp 4 m satellite lock snaps immediately with zero lag
+        TrackingManager.addPoint(
+            TrackPoint(49.19012, 16.61000, timestampMillis = t0 + 4_000L, accuracyMeters = 4.0f, speedMps = 1.2f)
+        )
+        assertEquals(49.19012, TrackingManager.currentLocation.value!!.latitude, 0.000001)
+    }
 }

@@ -183,16 +183,63 @@ object TrackingManager {
                 return
             }
 
+            // 1b. Medium-term multipath guard (20 s) against local >2x accuracy spikes while stationary/slow
+            // (does not block genuine travel into a forest canyon where displacement exceeds the local error radius)
+            val isStationaryOrSlow = point.speedMps == null || point.speedMps < 1.0f
+            if (isStationaryOrSlow &&
+                existingAcc in 0.1f..8.0f &&
+                incomingAcc > 12.0f &&
+                incomingAcc > existingAcc * 2.0f &&
+                ageDeltaMs in 0..20_000L
+            ) {
+                val jumpMeters = calculateDistanceMeters(
+                    existingLoc.latitude, existingLoc.longitude,
+                    point.latitude, point.longitude
+                )
+                if (jumpMeters <= incomingAcc * 2.0) {
+                    return
+                }
+            }
+
             // 2. Long-term guard (3 min) against coarse non-satellite cell-tower jumps (> 25 m)
             if (incomingAcc > 25.0f && existingAcc <= 22.0f && ageDeltaMs in 0..180_000L) {
                 return
             }
         }
 
-        val enrichedPoint = if (_currentAltitudeMeters.value != null) {
-            point.copy(altitudeMeters = _currentAltitudeMeters.value)
+        val stabilizedPoint = if (existingLoc != null &&
+            existingLoc.accuracyMeters > 10.0f &&
+            incomingAcc in 10.01f..25.0f &&
+            incomingAcc >= existingLoc.accuracyMeters - 2.0f &&
+            (point.speedMps == null || point.speedMps < 0.8f) &&
+            (point.timestampMillis - existingLoc.timestampMillis) in 1L..15_000L
+        ) {
+            val driftMeters = calculateDistanceMeters(
+                existingLoc.latitude, existingLoc.longitude,
+                point.latitude, point.longitude
+            )
+            val uncertaintyRadius = maxOf(existingLoc.accuracyMeters, incomingAcc).toDouble()
+            if (driftMeters <= uncertaintyRadius) {
+                // Inverse-variance blend dampens indoor/urban-canyon multipath ping-pong toward the true centroid
+                val oldVar = existingLoc.accuracyMeters.toDouble() * existingLoc.accuracyMeters.toDouble()
+                val newVar = incomingAcc.toDouble() * incomingAcc.toDouble()
+                val newWeight = (oldVar / (oldVar + newVar)).coerceIn(0.2, 0.5)
+                val oldWeight = 1.0 - newWeight
+                point.copy(
+                    latitude = existingLoc.latitude * oldWeight + point.latitude * newWeight,
+                    longitude = existingLoc.longitude * oldWeight + point.longitude * newWeight
+                )
+            } else {
+                point
+            }
         } else {
             point
+        }
+
+        val enrichedPoint = if (_currentAltitudeMeters.value != null) {
+            stabilizedPoint.copy(altitudeMeters = _currentAltitudeMeters.value)
+        } else {
+            stabilizedPoint
         }
 
         // Update live map cursor for every valid satellite fix (including forest canopy up to 25 m)

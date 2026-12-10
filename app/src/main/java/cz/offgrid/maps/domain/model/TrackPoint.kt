@@ -11,5 +11,6 @@ data class TrackPoint(
     val altitudeMeters: Double? = null,
     val timestampMillis: Long = System.currentTimeMillis(),
     val accuracyMeters: Float = 0f,
-    val speedMps: Float? = null
+    val speedMps: Float? = null,
+    val bearingDegrees: Float? = null
 )

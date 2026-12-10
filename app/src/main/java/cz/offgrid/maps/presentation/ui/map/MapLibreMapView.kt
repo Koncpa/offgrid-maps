@@ -76,13 +76,20 @@ fun MapLibreMapView(
     val context = LocalContext.current
     @Suppress("DEPRECATION")
     val lifecycleOwner = LocalLifecycleOwner.current
+    val currentOnUserPanGesture by rememberUpdatedState(onUserPanGesture)
     val currentOnCameraZoomChanged by rememberUpdatedState(onCameraZoomChanged)
+    val currentOnMapReady by rememberUpdatedState(onMapReady)
 
     RememberMapLibreInit(context)
 
     var mapInstance by remember { mutableStateOf<MapLibreMap?>(null) }
     var isStyleLoaded by remember { mutableStateOf(false) }
     var isScreenVisible by remember { mutableStateOf(true) }
+    var lastRenderedContoursGeoJson by remember { mutableStateOf<String?>(null) }
+    var lastRenderedTrailsGeoJson by remember { mutableStateOf<String?>(null) }
+    var lastRenderedPoisGeoJson by remember { mutableStateOf<String?>(null) }
+    var lastRenderedTrackPoints by remember { mutableStateOf<List<TrackPoint>?>(null) }
+    var lastRenderedPlannedRoute by remember { mutableStateOf<List<TrackPoint>?>(null) }
     val customContoursGeoJson by ContourTileManager.customContoursGeoJson.collectAsState()
     val customTrailsGeoJson by OfflineRegionHelper.customTrailsGeoJson.collectAsState()
     val customPoisGeoJson by OfflineRegionHelper.customPoisGeoJson.collectAsState()
@@ -175,7 +182,7 @@ fun MapLibreMapView(
             // Unlock automatic GPS camera follow when the user pans the map manually
             map.addOnCameraMoveStartedListener { reason ->
                 if (reason == MapLibreMap.OnCameraMoveStartedListener.REASON_API_GESTURE) {
-                    onUserPanGesture()
+                    currentOnUserPanGesture()
                 }
             }
 
@@ -255,6 +262,11 @@ fun MapLibreMapView(
                     )
                 )
 
+                lastRenderedContoursGeoJson = null
+                lastRenderedTrailsGeoJson = null
+                lastRenderedPoisGeoJson = null
+                lastRenderedTrackPoints = null
+                lastRenderedPlannedRoute = null
                 isStyleLoaded = true
 
                 if (mbtilesFile == null) {
@@ -266,38 +278,41 @@ fun MapLibreMapView(
                 }
             }
 
-            onMapReady(map)
+            currentOnMapReady(map)
         }
     }
 
-    // Update offline contour lines downloaded for regions outside South Moravia
-    LaunchedEffect(customContoursGeoJson, isStyleLoaded) {
+    // Update offline contour lines downloaded for regions outside South Moravia (only when visible and changed)
+    LaunchedEffect(customContoursGeoJson, isStyleLoaded, isScreenVisible) {
         val geoJson = customContoursGeoJson
-        if (isStyleLoaded && !geoJson.isNullOrEmpty()) {
+        if (isStyleLoaded && isScreenVisible && !geoJson.isNullOrEmpty() && geoJson != lastRenderedContoursGeoJson) {
             mapInstance?.style?.getSourceAs<GeoJsonSource>(CUSTOM_CONTOURS_SOURCE_ID)?.let { source ->
                 source.setGeoJson(geoJson)
+                lastRenderedContoursGeoJson = geoJson
                 mapInstance?.triggerRepaint()
             }
         }
     }
 
-    // Update marked hiking trails for the local 3x3 spatial tile grid around the viewport
-    LaunchedEffect(customTrailsGeoJson, isStyleLoaded) {
+    // Update marked hiking trails for the local 3x3 spatial tile grid around the viewport (only when visible and changed)
+    LaunchedEffect(customTrailsGeoJson, isStyleLoaded, isScreenVisible) {
         val trailsJson = customTrailsGeoJson
-        if (isStyleLoaded && !trailsJson.isNullOrEmpty()) {
+        if (isStyleLoaded && isScreenVisible && !trailsJson.isNullOrEmpty() && trailsJson != lastRenderedTrailsGeoJson) {
             mapInstance?.style?.getSourceAs<GeoJsonSource>(CUSTOM_KCT_TRAILS_SOURCE_ID)?.let { source ->
                 source.setGeoJson(trailsJson)
+                lastRenderedTrailsGeoJson = trailsJson
                 mapInstance?.triggerRepaint()
             }
         }
     }
 
-    // Update outdoor POIs (springs, shelters, huts, saddles, landmarks, rescue)
-    LaunchedEffect(customPoisGeoJson, isStyleLoaded) {
+    // Update outdoor POIs (springs, shelters, huts, saddles, landmarks, rescue) only when visible and changed
+    LaunchedEffect(customPoisGeoJson, isStyleLoaded, isScreenVisible) {
         val poisJson = customPoisGeoJson
-        if (isStyleLoaded && !poisJson.isNullOrEmpty()) {
+        if (isStyleLoaded && isScreenVisible && !poisJson.isNullOrEmpty() && poisJson != lastRenderedPoisGeoJson) {
             mapInstance?.style?.getSourceAs<GeoJsonSource>(CUSTOM_OUTDOOR_POIS_SOURCE_ID)?.let { source ->
                 source.setGeoJson(poisJson)
+                lastRenderedPoisGeoJson = poisJson
                 mapInstance?.triggerRepaint()
             }
         }
@@ -327,51 +342,65 @@ fun MapLibreMapView(
         }
     }
 
-    // Update recorded track polyline (repaints only when screen is visible; debounced & decimated on long hikes)
+    // Update recorded track polyline (repaints only when screen is visible and points changed; debounced & decimated on long hikes)
     var lastTrackRenderMs by remember { mutableLongStateOf(0L) }
     var lastTrackRenderSize by remember { mutableIntStateOf(0) }
     LaunchedEffect(trackPoints, isStyleLoaded, isScreenVisible) {
         if (isStyleLoaded && isScreenVisible) {
-            val nowMs = System.currentTimeMillis()
-            val isResetOrShort = trackPoints.size < 20 || trackPoints.size < lastTrackRenderSize
-            if (!isResetOrShort && (nowMs - lastTrackRenderMs) < TRACK_POLYLINE_MIN_REDRAW_MS) {
-                delay(TRACK_POLYLINE_MIN_REDRAW_MS - (nowMs - lastTrackRenderMs))
-            }
-            mapInstance?.style?.getSourceAs<GeoJsonSource>(TRACK_LINE_SOURCE_ID)?.let { source ->
-                if (trackPoints.size >= 2) {
-                    val displayPts = downsampleTrackForDisplay(trackPoints)
-                    val coords = displayPts.map { Point.fromLngLat(it.longitude, it.latitude) }
-                    val feature = Feature.fromGeometry(LineString.fromLngLats(coords))
-                    source.setGeoJson(FeatureCollection.fromFeature(feature))
-                } else {
-                    source.setGeoJson(FeatureCollection.fromFeatures(emptyArray()))
+            val alreadyRendered = lastRenderedTrackPoints != null && (
+                trackPoints === lastRenderedTrackPoints ||
+                    (trackPoints.isEmpty() && lastRenderedTrackPoints?.isEmpty() == true)
+                )
+            if (!alreadyRendered) {
+                val nowMs = System.currentTimeMillis()
+                val isResetOrShort = trackPoints.size < 20 || trackPoints.size < lastTrackRenderSize
+                if (!isResetOrShort && (nowMs - lastTrackRenderMs) < TRACK_POLYLINE_MIN_REDRAW_MS) {
+                    delay(TRACK_POLYLINE_MIN_REDRAW_MS - (nowMs - lastTrackRenderMs))
                 }
-                lastTrackRenderMs = System.currentTimeMillis()
-                lastTrackRenderSize = trackPoints.size
-                mapInstance?.triggerRepaint()
-                delay(60L)
-                mapInstance?.triggerRepaint()
+                mapInstance?.style?.getSourceAs<GeoJsonSource>(TRACK_LINE_SOURCE_ID)?.let { source ->
+                    if (trackPoints.size >= 2) {
+                        val displayPts = downsampleTrackForDisplay(trackPoints)
+                        val coords = displayPts.map { Point.fromLngLat(it.longitude, it.latitude) }
+                        val feature = Feature.fromGeometry(LineString.fromLngLats(coords))
+                        source.setGeoJson(FeatureCollection.fromFeature(feature))
+                    } else {
+                        source.setGeoJson(FeatureCollection.fromFeatures(emptyArray()))
+                    }
+                    lastRenderedTrackPoints = trackPoints
+                    lastTrackRenderMs = System.currentTimeMillis()
+                    lastTrackRenderSize = trackPoints.size
+                    mapInstance?.triggerRepaint()
+                    delay(60L)
+                    mapInstance?.triggerRepaint()
+                }
             }
         }
     }
 
-    // Update planned GPX route polyline
+    // Update planned GPX route polyline only when route data changes (avoids re-tessellating 3,000+ points on every wrist raise)
     // Note: MapLibre's C++ worker tessellates 3,000+ points asynchronously (~40-120 ms), so we trigger post-tessellation repaints
     LaunchedEffect(plannedRoutePoints, isStyleLoaded, isScreenVisible) {
         if (isStyleLoaded && isScreenVisible) {
-            mapInstance?.style?.getSourceAs<GeoJsonSource>(PLANNED_ROUTE_SOURCE_ID)?.let { source ->
-                if (plannedRoutePoints.size >= 2) {
-                    val coords = plannedRoutePoints.map { Point.fromLngLat(it.longitude, it.latitude) }
-                    val feature = Feature.fromGeometry(LineString.fromLngLats(coords))
-                    source.setGeoJson(FeatureCollection.fromFeature(feature))
-                } else {
-                    source.setGeoJson(FeatureCollection.fromFeatures(emptyArray()))
+            val alreadyRendered = lastRenderedPlannedRoute != null && (
+                plannedRoutePoints === lastRenderedPlannedRoute ||
+                    (plannedRoutePoints.isEmpty() && lastRenderedPlannedRoute?.isEmpty() == true)
+                )
+            if (!alreadyRendered) {
+                mapInstance?.style?.getSourceAs<GeoJsonSource>(PLANNED_ROUTE_SOURCE_ID)?.let { source ->
+                    if (plannedRoutePoints.size >= 2) {
+                        val coords = plannedRoutePoints.map { Point.fromLngLat(it.longitude, it.latitude) }
+                        val feature = Feature.fromGeometry(LineString.fromLngLats(coords))
+                        source.setGeoJson(FeatureCollection.fromFeature(feature))
+                    } else {
+                        source.setGeoJson(FeatureCollection.fromFeatures(emptyArray()))
+                    }
+                    lastRenderedPlannedRoute = plannedRoutePoints
+                    mapInstance?.triggerRepaint()
+                    delay(60L)
+                    mapInstance?.triggerRepaint()
+                    delay(140L)
+                    mapInstance?.triggerRepaint()
                 }
-                mapInstance?.triggerRepaint()
-                delay(60L)
-                mapInstance?.triggerRepaint()
-                delay(140L)
-                mapInstance?.triggerRepaint()
             }
         }
     }

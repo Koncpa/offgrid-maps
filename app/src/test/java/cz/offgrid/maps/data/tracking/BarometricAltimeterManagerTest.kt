@@ -152,4 +152,13 @@ class BarometricAltimeterManagerTest {
         assertNotNull(restored.altitudeMeters.value)
         assertTrue(restored.altitudeMeters.value!! > 630.0)
     }
+
+    @Test
+    fun resolveReportLatencyUs_batchesBackgroundTrackingAndKeepsHudZeroLatency() {
+        assertEquals(0, BarometricAltimeterManager.resolveReportLatencyUs(isTrackingOwner = false))
+        assertEquals(
+            BarometricAltimeterManager.BACKGROUND_BARO_FIFO_LATENCY_US,
+            BarometricAltimeterManager.resolveReportLatencyUs(isTrackingOwner = true)
+        )
+    }
 }
