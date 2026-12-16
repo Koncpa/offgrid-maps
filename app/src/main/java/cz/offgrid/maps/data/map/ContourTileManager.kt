@@ -148,8 +148,8 @@ object ContourTileManager {
      */
     fun loadCachedCustomContours(
         context: Context,
-        centerLat: Double = 49.1246,
-        centerLon: Double = 16.3353
+        centerLat: Double = OfflineRegionHelper.DEFAULT_FALLBACK_LAT,
+        centerLon: Double = OfflineRegionHelper.DEFAULT_FALLBACK_LON
     ) {
         ensureViewportContours(
             context = context,

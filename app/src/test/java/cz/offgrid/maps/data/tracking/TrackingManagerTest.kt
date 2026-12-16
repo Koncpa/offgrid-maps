@@ -221,8 +221,8 @@ class TrackingManagerTest {
             TrackPoint(49.1246, 16.3353),
             TrackPoint(49.1268, 16.3321)
         )
-        TrackingManager.setPlannedRoute("Udoli_Oslava", route)
-        assertEquals("Udoli_Oslava", TrackingManager.plannedRouteName.value)
+        TrackingManager.setPlannedRoute("Sample_Route", route)
+        assertEquals("Sample_Route", TrackingManager.plannedRouteName.value)
         assertEquals(2, TrackingManager.plannedRoutePoints.value.size)
 
         // Step off-route (> 60 m)
@@ -236,8 +236,8 @@ class TrackingManagerTest {
         assertFalse(TrackingManager.isOffRoute.value)
 
         // Reload the same route -> immediately restores all points
-        TrackingManager.setPlannedRoute("Udoli_Oslava", route.toList())
-        assertEquals("Udoli_Oslava", TrackingManager.plannedRouteName.value)
+        TrackingManager.setPlannedRoute("Sample_Route", route.toList())
+        assertEquals("Sample_Route", TrackingManager.plannedRouteName.value)
         assertEquals(2, TrackingManager.plannedRoutePoints.value.size)
     }
 

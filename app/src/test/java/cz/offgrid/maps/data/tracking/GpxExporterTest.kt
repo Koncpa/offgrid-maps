@@ -270,5 +270,27 @@ class GpxExporterTest {
         GpxExporter.appendFixed1Decimal(sb, -0.02)
         assertEquals("0.0", sb.toString())
     }
+
+    @Test
+    fun listSavedGpxFiles_doesNotSeedSampleTrack_andRemovesLegacySeededSample() {
+        val tracksDir = File(context.filesDir, "tracks").apply {
+            deleteRecursively()
+            mkdirs()
+        }
+
+        // Fresh install must remain completely empty (no bundled sample GPX routes)
+        assertTrue(GpxExporter.listSavedGpxFiles(context).isEmpty())
+
+        // Simulate upgrade from v1.1.0 with legacy seeded marker + sample track + user's own route
+        tracksDir.deleteRecursively()
+        tracksDir.mkdirs()
+        File(tracksDir, ".sample_seeded_v5").writeText("1")
+        File(tracksDir, "Udoli_Oslava.gpx").writeText("<gpx version=\"1.1\"/>")
+        File(tracksDir, "my_alpine_hike.gpx").writeText("<gpx version=\"1.1\"/>")
+
+        val afterUpgrade = GpxExporter.listSavedGpxFiles(context)
+        assertEquals(listOf("my_alpine_hike.gpx"), afterUpgrade.map { it.name })
+        assertFalse(File(tracksDir, ".sample_seeded_v5").exists())
+    }
 }
 

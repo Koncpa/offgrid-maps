@@ -354,7 +354,7 @@ object GpxExporter {
      */
     fun listSavedGpxFiles(context: Context): List<File> {
         val dir = getTracksDir(context)
-        ensureSampleTrackExists(context, dir)
+        cleanupLegacySampleTracks(dir)
         syncExternalGpxDirectories(context, dir)
         return dir.listFiles { f ->
             f.isFile && !f.name.startsWith(".") && f.extension.equals("gpx", ignoreCase = true)
@@ -573,35 +573,15 @@ object GpxExporter {
         }
     }
 
-    private fun ensureSampleTrackExists(context: Context, tracksDir: File) {
-        val initMarker = File(tracksDir, ".sample_seeded_v5")
-        if (initMarker.exists()) return
-        initMarker.writeText("1")
+    private fun cleanupLegacySampleTracks(tracksDir: File) {
+        val cleanupMarker = File(tracksDir, ".sample_cleanup_v6")
+        if (cleanupMarker.exists()) return
+        cleanupMarker.writeText("1")
 
-        // Remove obsolete sample tracks from earlier development builds
-        listOf(
-            "oslavany_kct_okruh.gpx",
-            "Oslavany_zamecky_okruh.gpx",
-            "Zbysovska_halda_okruh.gpx",
-            "Oslavany_Zbysov_KCT.gpx",
-            "Oslavany_Ivancice_KCT.gpx"
-        ).forEach { oldName ->
-            File(tracksDir, oldName).takeIf { it.exists() }?.delete()
-            recordDeletedTrackName(tracksDir, oldName)
-        }
-
-        // Seed the real Oslava River Valley route (3,131 points) from assets
-        val assetName = "Udoli_Oslava.gpx"
-        val target = File(tracksDir, assetName)
-        if (!target.exists()) {
-            try {
-                context.assets.open(assetName).use { input ->
-                    target.outputStream().use { output ->
-                        input.copyTo(output)
-                    }
-                }
-            } catch (_: Exception) {
-            }
+        val legacySeedMarker = File(tracksDir, ".sample_seeded_v5")
+        if (legacySeedMarker.exists()) {
+            File(tracksDir, "Udoli_Oslava.gpx").takeIf { it.exists() }?.delete()
+            legacySeedMarker.delete()
         }
     }
 }

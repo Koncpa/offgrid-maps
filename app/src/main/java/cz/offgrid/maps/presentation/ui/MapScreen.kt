@@ -225,6 +225,8 @@ fun MapScreen(
     val lastSavedSummary by TrackingManager.lastSavedSummary.collectAsState()
     val offlineStatus by OfflineRegionHelper.statusText.collectAsState()
     val isOfflineReady by OfflineRegionHelper.isOfflineReady.collectAsState()
+    val isSavedRegionsLoaded by OfflineRegionHelper.isSavedRegionsLoaded.collectAsState()
+    val isGlobalCatalogLoaded by OfflineRegionHelper.isGlobalCatalogLoaded.collectAsState()
     val catalogRegions by OfflineRegionHelper.catalogRegions.collectAsState()
     val activeDownloadTitle by OfflineRegionHelper.activeDownloadTitle.collectAsState()
     val downloadError by OfflineRegionHelper.downloadError.collectAsState()
@@ -232,7 +234,9 @@ fun MapScreen(
 
     var zoomLevel by remember { mutableFloatStateOf(13.0f) }
     var maplibreMapInstance by remember { mutableStateOf<MapLibreMap?>(null) }
-    var dismissOfflinePrompt by remember { mutableStateOf(false) }
+    var dismissOfflinePrompt by remember {
+        mutableStateOf(OfflineRegionHelper.isOfflinePromptDismissed(context))
+    }
 
     // Haptic alert on the wrist when deviating from the planned GPX route (> 60 m)
     LaunchedEffect(isOffRoute) {
@@ -553,6 +557,8 @@ fun MapScreen(
 
         // For users without any saved offline region yet, suggest the nearest catalog region by GPS
         if (lastSavedSummary == null &&
+            isSavedRegionsLoaded &&
+            isGlobalCatalogLoaded &&
             !isOfflineReady &&
             savedOfflineRegions.isEmpty() &&
             activeDownloadTitle == null &&
@@ -570,6 +576,11 @@ fun MapScreen(
                         activeLocation.latitude, activeLocation.longitude,
                         preset.centerLat, preset.centerLon
                     )
+                }?.takeIf { preset ->
+                    TrackingManager.calculateDistanceMeters(
+                        activeLocation.latitude, activeLocation.longitude,
+                        preset.centerLat, preset.centerLon
+                    ) <= 250_000.0
                 }
             }
             if (nearestPreset != null) {
@@ -607,7 +618,10 @@ fun MapScreen(
                         maxLines = 1,
                         softWrap = false,
                         modifier = Modifier
-                            .clickable { dismissOfflinePrompt = true }
+                            .clickable {
+                                dismissOfflinePrompt = true
+                                OfflineRegionHelper.setOfflinePromptDismissed(context, true)
+                            }
                             .padding(horizontal = 2.dp)
                     )
                 }

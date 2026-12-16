@@ -88,10 +88,14 @@ data class OutdoorPoi(
  */
 object OfflineRegionHelper {
 
+    internal const val DEFAULT_FALLBACK_LAT = 46.0207 // Zermatt / Swiss Alps (neutral global fallback before first GPS fix)
+    internal const val DEFAULT_FALLBACK_LON = 7.7491
+
     private const val REGION_NAME_JMK = "Jihomoravsky_kraj_z14_v3"
     private const val MAP_PREFS_NAME = "offgrid_map_prefs"
     private const val KEY_LAST_LAT = "last_viewport_lat"
     private const val KEY_LAST_LON = "last_viewport_lon"
+    private const val KEY_OFFLINE_PROMPT_DISMISSED = "offline_prompt_dismissed"
     private const val CACHED_CATALOG_FILE = "cached_github_catalog.json"
     private const val ASSET_DEFAULT_CATALOG_FILE = "default_catalog.json"
     private const val ASSET_JMK_POIS_FILE = "jmk_outdoor_pois.geojson"
@@ -128,6 +132,12 @@ object OfflineRegionHelper {
     private val _isOfflineReady = MutableStateFlow(false)
     val isOfflineReady: StateFlow<Boolean> = _isOfflineReady.asStateFlow()
 
+    private val _isSavedRegionsLoaded = MutableStateFlow(false)
+    val isSavedRegionsLoaded: StateFlow<Boolean> = _isSavedRegionsLoaded.asStateFlow()
+
+    private val _isGlobalCatalogLoaded = MutableStateFlow(false)
+    val isGlobalCatalogLoaded: StateFlow<Boolean> = _isGlobalCatalogLoaded.asStateFlow()
+
     private val _savedRegions = MutableStateFlow<List<SavedOfflineRegion>>(emptyList())
     val savedRegions: StateFlow<List<SavedOfflineRegion>> = _savedRegions.asStateFlow()
 
@@ -135,6 +145,17 @@ object OfflineRegionHelper {
     private var lastSavedCenterLat = Double.NaN
     @Volatile
     private var lastSavedCenterLon = Double.NaN
+
+    fun isOfflinePromptDismissed(context: Context): Boolean =
+        context.getSharedPreferences(MAP_PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_OFFLINE_PROMPT_DISMISSED, false)
+
+    fun setOfflinePromptDismissed(context: Context, dismissed: Boolean) {
+        context.getSharedPreferences(MAP_PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_OFFLINE_PROMPT_DISMISSED, dismissed)
+            .apply()
+    }
 
     internal fun shouldPersistLastKnownCenter(
         lastLat: Double,
@@ -164,14 +185,14 @@ object OfflineRegionHelper {
     fun loadLastKnownCenter(context: Context): Pair<Double, Double> {
         val prefs = context.getSharedPreferences(MAP_PREFS_NAME, Context.MODE_PRIVATE)
         if (prefs.contains(KEY_LAST_LAT) && prefs.contains(KEY_LAST_LON)) {
-            return prefs.getFloat(KEY_LAST_LAT, 49.1246f).toDouble() to
-                prefs.getFloat(KEY_LAST_LON, 16.3353f).toDouble()
+            return prefs.getFloat(KEY_LAST_LAT, DEFAULT_FALLBACK_LAT.toFloat()).toDouble() to
+                prefs.getFloat(KEY_LAST_LON, DEFAULT_FALLBACK_LON.toFloat()).toDouble()
         }
         val savedFirst = _savedRegions.value.firstOrNull()
         if (savedFirst != null) {
             return savedFirst.centerLat to savedFirst.centerLon
         }
-        return 49.1246 to 16.3353
+        return DEFAULT_FALLBACK_LAT to DEFAULT_FALLBACK_LON
     }
 
     private val northAmericaCodes = setOf(
@@ -254,9 +275,9 @@ object OfflineRegionHelper {
     @Volatile
     private var isUserBrowsingMap = false
     @Volatile
-    private var lastViewportLat = 49.1246
+    private var lastViewportLat = DEFAULT_FALLBACK_LAT
     @Volatile
-    private var lastViewportLon = 16.3353
+    private var lastViewportLon = DEFAULT_FALLBACK_LON
 
     @Volatile
     private var localStyleServerPort: Int = 0
@@ -380,8 +401,8 @@ object OfflineRegionHelper {
                 for (region in sortedRegions) {
                     val rawMeta = String(region.metadata, StandardCharsets.UTF_8)
                     val bounds = region.definition.bounds
-                    val centerLat = bounds?.center?.latitude ?: 49.1246
-                    val centerLon = bounds?.center?.longitude ?: 16.3353
+                    val centerLat = bounds?.center?.latitude ?: DEFAULT_FALLBACK_LAT
+                    val centerLon = bounds?.center?.longitude ?: DEFAULT_FALLBACK_LON
                     val isJmk = rawMeta.startsWith("Jihomoravsky_kraj")
                     val title = if (isJmk) {
                         "South Moravia"
@@ -421,6 +442,7 @@ object OfflineRegionHelper {
                 _savedRegions.value = sorted
                 val hasRegions = sorted.isNotEmpty()
                 _isOfflineReady.value = hasRegions
+                _isSavedRegionsLoaded.value = true
                 if (!isDownloading) {
                     _statusText.value = if (hasRegions) "OFFLINE" else "NO MAP"
                     if (!hasRegions) {
@@ -484,6 +506,7 @@ object OfflineRegionHelper {
                 if (regions.isEmpty()) {
                     _isOfflineReady.value = false
                     _statusText.value = "NO MAP"
+                    _isSavedRegionsLoaded.value = true
                     MapLibre.setConnected(true)
                     return
                 }
@@ -507,6 +530,7 @@ object OfflineRegionHelper {
 
             override fun onError(error: String) {
                 _statusText.value = "NO MAP"
+                _isSavedRegionsLoaded.value = true
             }
         })
     }
@@ -558,6 +582,7 @@ object OfflineRegionHelper {
             parseCatalogJson(cacheFile.readText())?.let { cachedList ->
                 if (cachedList.isNotEmpty()) {
                     _catalogRegions.value = cachedList
+                    _isGlobalCatalogLoaded.value = true
                 }
             }
         } else {
@@ -566,6 +591,7 @@ object OfflineRegionHelper {
                 parseCatalogJson(assetJson)?.let { bundledList ->
                     if (bundledList.isNotEmpty()) {
                         _catalogRegions.value = bundledList
+                        _isGlobalCatalogLoaded.value = true
                     }
                 }
             } catch (_: Exception) {
@@ -599,6 +625,7 @@ object OfflineRegionHelper {
                             if (!parsed.isNullOrEmpty()) {
                                 cacheFile.writeText(jsonText)
                                 _catalogRegions.value = parsed
+                                _isGlobalCatalogLoaded.value = true
                                 updated = true
                             }
                         }

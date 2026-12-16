@@ -67,6 +67,22 @@ class OfflineRegionContextTest {
     }
 
     @Test
+    fun loadLastKnownCenter_usesNeutralAlpineFallbackWhenUnset_andPersistsPromptDismissal() {
+        context.getSharedPreferences("offgrid_map_prefs", android.content.Context.MODE_PRIVATE)
+            .edit()
+            .clear()
+            .commit()
+
+        val (lat, lon) = OfflineRegionHelper.loadLastKnownCenter(context)
+        assertEquals(OfflineRegionHelper.DEFAULT_FALLBACK_LAT, lat, 0.0001)
+        assertEquals(OfflineRegionHelper.DEFAULT_FALLBACK_LON, lon, 0.0001)
+
+        assertFalse(OfflineRegionHelper.isOfflinePromptDismissed(context))
+        OfflineRegionHelper.setOfflinePromptDismissed(context, true)
+        assertTrue(OfflineRegionHelper.isOfflinePromptDismissed(context))
+    }
+
+    @Test
     fun mapFileManager_listsMbtilesCaseInsensitivelyAndComputesTotalSize() {
         val mgr = MapFileManager(context)
         assertNull(mgr.getDefaultMap())
