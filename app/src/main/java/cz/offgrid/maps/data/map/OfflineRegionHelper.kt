@@ -573,30 +573,45 @@ object OfflineRegionHelper {
     }
 
     /**
+     * Loads the offline region catalog from local cache, falling back to the bundled
+     * `default_catalog.json` asset if the cache is missing, corrupt, or empty.
+     */
+    internal fun loadLocalCatalog(context: Context): Boolean {
+        val cacheFile = File(context.filesDir, CACHED_CATALOG_FILE)
+        if (cacheFile.exists() && cacheFile.length() > 10L) {
+            val cachedList = try {
+                parseCatalogJson(cacheFile.readText())
+            } catch (_: Exception) {
+                null
+            }
+            if (!cachedList.isNullOrEmpty()) {
+                _catalogRegions.value = cachedList
+                _isGlobalCatalogLoaded.value = true
+                return true
+            }
+        }
+        return try {
+            val assetJson = context.assets.open(ASSET_DEFAULT_CATALOG_FILE).bufferedReader().use { it.readText() }
+            val bundledList = parseCatalogJson(assetJson)
+            if (!bundledList.isNullOrEmpty()) {
+                _catalogRegions.value = bundledList
+                _isGlobalCatalogLoaded.value = true
+                true
+            } else {
+                false
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
      * Loads the latest `catalog.json` from the private GitHub repository (`BuildConfig.MAPS_GITHUB_REPO`)
      * listing all countries and regions (or falls back to the local cache / bundled asset when offline).
      */
     fun syncCatalogFromGithub(context: Context) {
         val cacheFile = File(context.filesDir, CACHED_CATALOG_FILE)
-        if (cacheFile.exists() && cacheFile.length() > 10L) {
-            parseCatalogJson(cacheFile.readText())?.let { cachedList ->
-                if (cachedList.isNotEmpty()) {
-                    _catalogRegions.value = cachedList
-                    _isGlobalCatalogLoaded.value = true
-                }
-            }
-        } else {
-            try {
-                val assetJson = context.assets.open(ASSET_DEFAULT_CATALOG_FILE).bufferedReader().use { it.readText() }
-                parseCatalogJson(assetJson)?.let { bundledList ->
-                    if (bundledList.isNotEmpty()) {
-                        _catalogRegions.value = bundledList
-                        _isGlobalCatalogLoaded.value = true
-                    }
-                }
-            } catch (_: Exception) {
-            }
-        }
+        loadLocalCatalog(context)
 
         thread(name = "OffGridCatalogSync", isDaemon = true) {
             try {

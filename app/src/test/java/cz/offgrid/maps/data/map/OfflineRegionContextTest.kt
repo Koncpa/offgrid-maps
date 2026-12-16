@@ -357,5 +357,63 @@ class OfflineRegionContextTest {
             ContourTileManager.customContoursGeoJson.value.orEmpty().contains("\"ele\":1650")
         )
     }
+
+    @Test
+    fun loadLocalCatalog_fallsBackToBundledAssetWhenCacheMissingCorruptOrEmpty() {
+        val cacheFile = File(context.filesDir, "cached_github_catalog.json")
+
+        // 1. Missing cache -> loads bundled default_catalog.json (> 400 regions)
+        cacheFile.delete()
+        assertTrue(OfflineRegionHelper.loadLocalCatalog(context))
+        assertTrue(OfflineRegionHelper.isGlobalCatalogLoaded.value)
+        val bundledCount = OfflineRegionHelper.catalogRegions.value.size
+        assertTrue("Expected bundled global catalog (> 400 regions), got $bundledCount", bundledCount > 400)
+
+        // 2. Corrupt JSON cache -> must NOT stay stuck; falls back to bundled asset
+        cacheFile.writeText("{corrupt truncated json payload!!!")
+        assertTrue(OfflineRegionHelper.loadLocalCatalog(context))
+        assertEquals(bundledCount, OfflineRegionHelper.catalogRegions.value.size)
+        assertTrue(OfflineRegionHelper.isGlobalCatalogLoaded.value)
+
+        // 3. Valid JSON with empty countries -> falls back to bundled asset
+        cacheFile.writeText("""{"version":5,"countries":[]}""")
+        assertTrue(OfflineRegionHelper.loadLocalCatalog(context))
+        assertEquals(bundledCount, OfflineRegionHelper.catalogRegions.value.size)
+    }
+
+    @Test
+    fun loadLocalCatalog_usesValidCachedCatalogWhenPresent() {
+        val cacheFile = File(context.filesDir, "cached_github_catalog.json")
+        cacheFile.writeText(
+            """
+            {
+              "version": 99,
+              "countries": [
+                {
+                  "countryCode": "US",
+                  "countryName": "USA – States & National Parks",
+                  "continent": "North America",
+                  "regions": [
+                    {
+                      "id": "us_yosemite",
+                      "title": "Yosemite & High Sierra (CA)",
+                      "centerLat": 37.7459,
+                      "centerLon": -119.5332
+                    }
+                  ]
+                }
+              ]
+            }
+            """.trimIndent()
+        )
+        try {
+            assertTrue(OfflineRegionHelper.loadLocalCatalog(context))
+            assertTrue(OfflineRegionHelper.isGlobalCatalogLoaded.value)
+            assertEquals(listOf("us_yosemite"), OfflineRegionHelper.catalogRegions.value.map { it.id })
+        } finally {
+            cacheFile.delete()
+            OfflineRegionHelper.loadLocalCatalog(context)
+        }
+    }
 }
 

@@ -109,7 +109,7 @@ private data class CountrySummaryRow(
     val savedCount: Int
 )
 
-private sealed interface OverlayPage {
+internal sealed interface OverlayPage {
     val tabIndex: Int
 
     data object Routes : OverlayPage {
@@ -556,32 +556,28 @@ fun MapScreen(
         }
 
         // For users without any saved offline region yet, suggest the nearest catalog region by GPS
-        if (lastSavedSummary == null &&
-            isSavedRegionsLoaded &&
-            isGlobalCatalogLoaded &&
-            !isOfflineReady &&
-            savedOfflineRegions.isEmpty() &&
-            activeDownloadTitle == null &&
-            offlineStatus == "NO MAP" &&
-            !dismissOfflinePrompt &&
-            latestGpsPoint != null
+        if (shouldShowOfflinePrompt(
+                hasSavedSummary = lastSavedSummary != null,
+                isSavedRegionsLoaded = isSavedRegionsLoaded,
+                isGlobalCatalogLoaded = isGlobalCatalogLoaded,
+                isOfflineReady = isOfflineReady,
+                hasSavedRegions = savedOfflineRegions.isNotEmpty(),
+                isDownloading = activeDownloadTitle != null,
+                offlineStatus = offlineStatus,
+                isDismissed = dismissOfflinePrompt,
+                hasGpsFix = latestGpsPoint != null
+            )
         ) {
             val (nearestQLat, nearestQLon) = quantizeCoordBucket(
                 activeLocation.latitude,
                 activeLocation.longitude
             )
             val nearestPreset = remember(catalogRegions, nearestQLat, nearestQLon) {
-                catalogRegions.minByOrNull { preset ->
-                    TrackingManager.calculateDistanceMeters(
-                        activeLocation.latitude, activeLocation.longitude,
-                        preset.centerLat, preset.centerLon
-                    )
-                }?.takeIf { preset ->
-                    TrackingManager.calculateDistanceMeters(
-                        activeLocation.latitude, activeLocation.longitude,
-                        preset.centerLat, preset.centerLon
-                    ) <= 250_000.0
-                }
+                findNearestOfflinePromptRegion(
+                    catalogRegions = catalogRegions,
+                    latitude = activeLocation.latitude,
+                    longitude = activeLocation.longitude
+                )
             }
             if (nearestPreset != null) {
                 Row(
@@ -2229,6 +2225,56 @@ internal fun quantizeCoordBucket(lat: Double, lon: Double): Pair<Int, Int> {
     val qLat = (lat / 0.00045).roundToInt()
     val qLon = (lon / 0.00065).roundToInt()
     return qLat to qLon
+}
+
+internal const val OFFLINE_PROMPT_MAX_DISTANCE_METERS = 250_000.0
+
+/**
+ * Pure visibility predicate for the bottom "Get: <nearest region>" banner so it never flashes
+ * before saved regions or the global catalog have loaded, nor reappears once dismissed.
+ */
+internal fun shouldShowOfflinePrompt(
+    hasSavedSummary: Boolean,
+    isSavedRegionsLoaded: Boolean,
+    isGlobalCatalogLoaded: Boolean,
+    isOfflineReady: Boolean,
+    hasSavedRegions: Boolean,
+    isDownloading: Boolean,
+    offlineStatus: String,
+    isDismissed: Boolean,
+    hasGpsFix: Boolean
+): Boolean = !hasSavedSummary &&
+    isSavedRegionsLoaded &&
+    isGlobalCatalogLoaded &&
+    !isOfflineReady &&
+    !hasSavedRegions &&
+    !isDownloading &&
+    offlineStatus == "NO MAP" &&
+    !isDismissed &&
+    hasGpsFix
+
+/**
+ * Returns the closest catalog region within [maxDistanceMeters] of ([latitude], [longitude]), or null.
+ */
+internal fun findNearestOfflinePromptRegion(
+    catalogRegions: List<OfflinePresetRegion>,
+    latitude: Double,
+    longitude: Double,
+    maxDistanceMeters: Double = OFFLINE_PROMPT_MAX_DISTANCE_METERS
+): OfflinePresetRegion? {
+    var bestRegion: OfflinePresetRegion? = null
+    var bestDistance = maxDistanceMeters
+    for (preset in catalogRegions) {
+        val distance = TrackingManager.calculateDistanceMeters(
+            latitude, longitude,
+            preset.centerLat, preset.centerLon
+        )
+        if (distance <= bestDistance) {
+            bestDistance = distance
+            bestRegion = preset
+        }
+    }
+    return bestRegion
 }
 
 private fun requiredRuntimePermissions(): Array<String> = buildList {

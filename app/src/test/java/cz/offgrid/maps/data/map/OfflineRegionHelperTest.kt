@@ -528,4 +528,59 @@ class OfflineRegionHelperTest {
             tempDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun bundledAssets_containNoRouteFilesAndCatalogHasUniqueIdsAndValidBounds() {
+        val assetsDir = File("src/main/assets").let {
+            if (it.exists()) it else File("app/src/main/assets")
+        }
+        assertTrue("Assets directory must exist", assetsDir.isDirectory)
+
+        val forbiddenExtensions = setOf("gpx", "kml", "fit", "tcx")
+        val assetFiles = assetsDir.walkTopDown().filter { it.isFile }.toList()
+        for (file in assetFiles) {
+            val lowerName = file.name.lowercase()
+            assertTrue(
+                "Personal/sample route file must never be bundled in assets: ${file.name}",
+                file.extension.lowercase() !in forbiddenExtensions &&
+                    !lowerName.contains("udoli") &&
+                    !lowerName.contains("oslava")
+            )
+        }
+
+        val catalog = OfflineRegionHelper.parseCatalogJson(File(assetsDir, "default_catalog.json").readText())!!
+        val ids = catalog.map { it.id }
+        assertEquals("Catalog region IDs must be unique", ids.size, ids.toSet().size)
+        for (region in catalog) {
+            assertTrue("Invalid lat for ${region.id}: ${region.centerLat}", region.centerLat in -90.0..90.0)
+            assertTrue("Invalid lon for ${region.id}: ${region.centerLon}", region.centerLon in -180.0..180.0)
+            assertTrue("Blank title for ${region.id}", region.title.isNotBlank())
+        }
+    }
+
+    @Test
+    fun resolveContinent_mapsAllSixContinentsCaseInsensitively() {
+        assertEquals("Europe", OfflineRegionHelper.resolveContinent("ch"))
+        assertEquals("Europe", OfflineRegionHelper.resolveContinent("CZ"))
+        assertEquals("North America", OfflineRegionHelper.resolveContinent("us"))
+        assertEquals("South America", OfflineRegionHelper.resolveContinent("AR"))
+        assertEquals("Asia", OfflineRegionHelper.resolveContinent("jp"))
+        assertEquals("Africa", OfflineRegionHelper.resolveContinent("ZA"))
+        assertEquals("Australia & Oceania", OfflineRegionHelper.resolveContinent("nz"))
+    }
+
+    @Test
+    fun parseCatalogJson_returnsNullOnMalformedOrEmptyCountries() {
+        assertNull(OfflineRegionHelper.parseCatalogJson("{not valid json"))
+        assertNull(OfflineRegionHelper.parseCatalogJson("{}"))
+        assertTrue(OfflineRegionHelper.parseCatalogJson("""{"countries":[]}""").isNullOrEmpty())
+    }
+
+    @Test
+    fun removeFromDownloadQueue_ignoresMissingIdAndClearEmptiesQueue() {
+        OfflineRegionHelper.clearDownloadQueue()
+        assertTrue(OfflineRegionHelper.queuedRegions.value.isEmpty())
+        OfflineRegionHelper.removeFromDownloadQueue("non_existent_id")
+        assertTrue(OfflineRegionHelper.queuedRegions.value.isEmpty())
+    }
 }

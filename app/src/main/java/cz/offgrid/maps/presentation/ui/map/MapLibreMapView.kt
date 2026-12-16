@@ -346,33 +346,27 @@ fun MapLibreMapView(
     var lastTrackRenderMs by remember { mutableLongStateOf(0L) }
     var lastTrackRenderSize by remember { mutableIntStateOf(0) }
     LaunchedEffect(trackPoints, isStyleLoaded, isScreenVisible) {
-        if (isStyleLoaded && isScreenVisible) {
-            val alreadyRendered = lastRenderedTrackPoints != null && (
-                trackPoints === lastRenderedTrackPoints ||
-                    (trackPoints.isEmpty() && lastRenderedTrackPoints?.isEmpty() == true)
-                )
-            if (!alreadyRendered) {
-                val nowMs = System.currentTimeMillis()
-                val isResetOrShort = trackPoints.size < 20 || trackPoints.size < lastTrackRenderSize
-                if (!isResetOrShort && (nowMs - lastTrackRenderMs) < TRACK_POLYLINE_MIN_REDRAW_MS) {
-                    delay(TRACK_POLYLINE_MIN_REDRAW_MS - (nowMs - lastTrackRenderMs))
+        if (isStyleLoaded && isScreenVisible && !isSameRoutePoints(lastRenderedTrackPoints, trackPoints)) {
+            val nowMs = System.currentTimeMillis()
+            val isResetOrShort = trackPoints.size < 20 || trackPoints.size < lastTrackRenderSize
+            if (!isResetOrShort && (nowMs - lastTrackRenderMs) < TRACK_POLYLINE_MIN_REDRAW_MS) {
+                delay(TRACK_POLYLINE_MIN_REDRAW_MS - (nowMs - lastTrackRenderMs))
+            }
+            mapInstance?.style?.getSourceAs<GeoJsonSource>(TRACK_LINE_SOURCE_ID)?.let { source ->
+                if (trackPoints.size >= 2) {
+                    val displayPts = downsampleTrackForDisplay(trackPoints)
+                    val coords = displayPts.map { Point.fromLngLat(it.longitude, it.latitude) }
+                    val feature = Feature.fromGeometry(LineString.fromLngLats(coords))
+                    source.setGeoJson(FeatureCollection.fromFeature(feature))
+                } else {
+                    source.setGeoJson(FeatureCollection.fromFeatures(emptyArray()))
                 }
-                mapInstance?.style?.getSourceAs<GeoJsonSource>(TRACK_LINE_SOURCE_ID)?.let { source ->
-                    if (trackPoints.size >= 2) {
-                        val displayPts = downsampleTrackForDisplay(trackPoints)
-                        val coords = displayPts.map { Point.fromLngLat(it.longitude, it.latitude) }
-                        val feature = Feature.fromGeometry(LineString.fromLngLats(coords))
-                        source.setGeoJson(FeatureCollection.fromFeature(feature))
-                    } else {
-                        source.setGeoJson(FeatureCollection.fromFeatures(emptyArray()))
-                    }
-                    lastRenderedTrackPoints = trackPoints
-                    lastTrackRenderMs = System.currentTimeMillis()
-                    lastTrackRenderSize = trackPoints.size
-                    mapInstance?.triggerRepaint()
-                    delay(60L)
-                    mapInstance?.triggerRepaint()
-                }
+                lastRenderedTrackPoints = trackPoints
+                lastTrackRenderMs = System.currentTimeMillis()
+                lastTrackRenderSize = trackPoints.size
+                mapInstance?.triggerRepaint()
+                delay(60L)
+                mapInstance?.triggerRepaint()
             }
         }
     }
@@ -380,27 +374,21 @@ fun MapLibreMapView(
     // Update planned GPX route polyline only when route data changes (avoids re-tessellating 3,000+ points on every wrist raise)
     // Note: MapLibre's C++ worker tessellates 3,000+ points asynchronously (~40-120 ms), so we trigger post-tessellation repaints
     LaunchedEffect(plannedRoutePoints, isStyleLoaded, isScreenVisible) {
-        if (isStyleLoaded && isScreenVisible) {
-            val alreadyRendered = lastRenderedPlannedRoute != null && (
-                plannedRoutePoints === lastRenderedPlannedRoute ||
-                    (plannedRoutePoints.isEmpty() && lastRenderedPlannedRoute?.isEmpty() == true)
-                )
-            if (!alreadyRendered) {
-                mapInstance?.style?.getSourceAs<GeoJsonSource>(PLANNED_ROUTE_SOURCE_ID)?.let { source ->
-                    if (plannedRoutePoints.size >= 2) {
-                        val coords = plannedRoutePoints.map { Point.fromLngLat(it.longitude, it.latitude) }
-                        val feature = Feature.fromGeometry(LineString.fromLngLats(coords))
-                        source.setGeoJson(FeatureCollection.fromFeature(feature))
-                    } else {
-                        source.setGeoJson(FeatureCollection.fromFeatures(emptyArray()))
-                    }
-                    lastRenderedPlannedRoute = plannedRoutePoints
-                    mapInstance?.triggerRepaint()
-                    delay(60L)
-                    mapInstance?.triggerRepaint()
-                    delay(140L)
-                    mapInstance?.triggerRepaint()
+        if (isStyleLoaded && isScreenVisible && !isSameRoutePoints(lastRenderedPlannedRoute, plannedRoutePoints)) {
+            mapInstance?.style?.getSourceAs<GeoJsonSource>(PLANNED_ROUTE_SOURCE_ID)?.let { source ->
+                if (plannedRoutePoints.size >= 2) {
+                    val coords = plannedRoutePoints.map { Point.fromLngLat(it.longitude, it.latitude) }
+                    val feature = Feature.fromGeometry(LineString.fromLngLats(coords))
+                    source.setGeoJson(FeatureCollection.fromFeature(feature))
+                } else {
+                    source.setGeoJson(FeatureCollection.fromFeatures(emptyArray()))
                 }
+                lastRenderedPlannedRoute = plannedRoutePoints
+                mapInstance?.triggerRepaint()
+                delay(60L)
+                mapInstance?.triggerRepaint()
+                delay(140L)
+                mapInstance?.triggerRepaint()
             }
         }
     }
@@ -614,6 +602,17 @@ private fun RememberMapLibreInit(context: android.content.Context) {
 
 internal const val TRACK_POLYLINE_MIN_REDRAW_MS = 2500L
 internal const val MAX_RENDERED_TRACK_POINTS = 600
+
+/**
+ * Returns true when [incoming] matches the list already pushed to MapLibre's GeoJsonSource,
+ * avoiding redundant JNI serialization and C++ re-tessellation on every wrist raise.
+ */
+internal fun isSameRoutePoints(
+    rendered: List<TrackPoint>?,
+    incoming: List<TrackPoint>
+): Boolean = rendered != null && (
+    incoming === rendered || (incoming.isEmpty() && rendered.isEmpty())
+    )
 
 /**
  * Downsamples long recorded tracks (> [maxPoints]) uniformly for MapLibre display while always
