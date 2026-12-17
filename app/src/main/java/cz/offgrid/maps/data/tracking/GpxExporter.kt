@@ -37,6 +37,14 @@ data class GpxRouteSummary(
 )
 
 /**
+ * Result of a single-pass GPX import containing both the persisted internal file and its parsed route points.
+ */
+data class ImportedGpxRoute(
+    val file: File,
+    val points: List<TrackPoint>
+)
+
+/**
  * Exporter, importer, and parser for standard GPX 1.1 files (compatible with Mapy.com, Garmin, Strava, Komoot).
  */
 object GpxExporter {
@@ -46,25 +54,32 @@ object GpxExporter {
     /** Hard cap (10 MB) for untrusted GPX imports to prevent watch OOM or flash exhaustion. */
     internal const val MAX_IMPORT_BYTES = 10L * 1024L * 1024L
 
+    private val invalidExternalTrackSignatures: MutableSet<String> =
+        java.util.concurrent.ConcurrentHashMap.newKeySet()
+
     /**
-     * Saves recorded track points to a .gpx file in internal storage (`/files/tracks/`)
-     * and automatically exports a backup copy to the public `Download/OffGridMaps/` directory.
+     * Saves recorded track points atomically to a non-colliding `.gpx` file in private internal storage
+     * (`/files/tracks/`). Public export to `Download/OffGridMaps/` happens only on explicit user share/export.
      */
     fun saveTrackToGpx(context: Context, points: List<TrackPoint>, prefix: String = "hike"): File? {
         if (points.isEmpty()) return null
 
         val tracksDir = getTracksDir(context)
         val fileTimestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-        val fileName = "${prefix}_$fileTimestamp.gpx"
-        val gpxFile = File(tracksDir, fileName)
+        val gpxFile = resolveNonCollidingGpxFile(tracksDir, "${prefix}_$fileTimestamp")
+        val tmpFile = File(tracksDir, ".${gpxFile.name}.tmp")
 
         val xmlContent = buildGpxXml("Hike $fileTimestamp", points)
-        gpxFile.writeText(xmlContent)
+        tmpFile.writeText(xmlContent)
+        if (!tmpFile.renameTo(gpxFile)) {
+            gpxFile.writeText(xmlContent)
+            tmpFile.delete()
+        }
+        if (!gpxFile.exists() || gpxFile.length() == 0L) {
+            return null
+        }
+
         clearRecoveryCheckpoint(context)
-
-        // Export a copy to public Download/OffGridMaps/ for easy transfer to phone/PC
-        exportToPublicDownloads(context, fileName, xmlContent)
-
         return gpxFile
     }
 
@@ -99,7 +114,7 @@ object GpxExporter {
 
     /**
      * Checks at app startup whether an unfinished track checkpoint exists on disk (e.g. after battery depletion)
-     * and automatically promotes it to a permanent .gpx file.
+     * and atomically promotes it to a permanent private `.gpx` file without risking data loss on rename failure.
      */
     fun recoverUnfinishedTrackIfAny(context: Context): File? {
         if (TrackingManager.isTracking.value) return null
@@ -114,12 +129,17 @@ object GpxExporter {
         }
 
         val fileTimestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date(recoveryFile.lastModified()))
-        val fileName = "recovered_$fileTimestamp.gpx"
-        val recoveredFile = File(tracksDir, fileName)
+        val recoveredFile = resolveNonCollidingGpxFile(tracksDir, "recovered_$fileTimestamp")
         val xmlContent = recoveryFile.readText()
-        recoveryFile.renameTo(recoveredFile)
-        exportToPublicDownloads(context, fileName, xmlContent)
-        return recoveredFile
+        if (!recoveryFile.renameTo(recoveredFile)) {
+            recoveredFile.writeText(xmlContent)
+            if (recoveredFile.exists() && recoveredFile.length() > 0L) {
+                recoveryFile.delete()
+            } else {
+                return null
+            }
+        }
+        return if (recoveredFile.exists() && recoveredFile.length() > 0L) recoveredFile else null
     }
 
     /**
@@ -140,7 +160,8 @@ object GpxExporter {
     }
 
     /**
-     * Picks a non-colliding `.gpx` destination inside [tracksDir] so imports never silently overwrite saved hikes.
+     * Picks a non-colliding `.gpx` destination inside [tracksDir] so imports and rapid saves
+     * never silently overwrite existing hikes.
      */
     internal fun resolveNonCollidingGpxFile(tracksDir: File, baseName: String): File {
         val first = File(tracksDir, "$baseName.gpx")
@@ -153,10 +174,59 @@ object GpxExporter {
     }
 
     /**
-     * Imports a .gpx file from a Uri (e.g. system file picker or Bluetooth / Quick Share).
-     * Enforces [maxBytes] size cap and avoids overwriting existing tracks with identical names.
+     * Guards against Confused Deputy `file://` or self-FileProvider URI attacks attempting to read
+     * private application storage (`files/`, `shared_prefs/`, `databases/`, `/proc/`, `/sys/`).
      */
-    fun importGpxFromUri(context: Context, uri: Uri, maxBytes: Long = MAX_IMPORT_BYTES): File? {
+    internal fun isSafeImportUri(context: Context, uri: Uri): Boolean {
+        val scheme = uri.scheme?.lowercase(Locale.US) ?: return false
+        return when (scheme) {
+            "content" -> {
+                val authority = uri.authority?.lowercase(Locale.US) ?: ""
+                authority != "${context.packageName.lowercase(Locale.US)}.fileprovider"
+            }
+            "file" -> {
+                val rawPath = uri.path ?: return false
+                val canonical = try {
+                    File(rawPath).canonicalPath
+                } catch (_: Exception) {
+                    return false
+                }
+                if (canonical.startsWith("/proc/") || canonical.startsWith("/sys/")) {
+                    return false
+                }
+                val dataDir = context.applicationInfo?.dataDir?.let { File(it) } ?: context.filesDir.parentFile
+                val protectedDirs = buildList {
+                    add(context.filesDir)
+                    add(context.noBackupFilesDir)
+                    if (dataDir != null) {
+                        add(File(dataDir, "shared_prefs"))
+                        add(File(dataDir, "databases"))
+                        add(File(dataDir, "code_cache"))
+                    }
+                }
+                protectedDirs.none { dir ->
+                    try {
+                        val dirCanonical = dir.canonicalPath
+                        val prefix = if (dirCanonical.endsWith(File.separator)) dirCanonical else dirCanonical + File.separator
+                        canonical == dirCanonical || canonical.startsWith(prefix)
+                    } catch (_: Exception) {
+                        true
+                    }
+                }
+            }
+            else -> false
+        }
+    }
+
+    /**
+     * Single-pass GPX import from [uri] returning both the saved internal [File] and already-parsed [TrackPoint] list.
+     */
+    fun importGpxRouteFromUri(
+        context: Context,
+        uri: Uri,
+        maxBytes: Long = MAX_IMPORT_BYTES
+    ): ImportedGpxRoute? {
+        if (!isSafeImportUri(context, uri)) return null
         return try {
             val content = context.contentResolver.openInputStream(uri)?.use { stream ->
                 readBoundedUtf8(stream, maxBytes)
@@ -175,11 +245,18 @@ object GpxExporter {
 
             val targetFile = resolveNonCollidingGpxFile(getTracksDir(context), rawName)
             targetFile.writeText(content)
-            targetFile
+            ImportedGpxRoute(file = targetFile, points = points)
         } catch (_: Exception) {
             null
         }
     }
+
+    /**
+     * Imports a .gpx file from a Uri (e.g. system file picker or Bluetooth / Quick Share).
+     * Enforces [maxBytes] size cap, Confused Deputy URI validation, and non-colliding filenames.
+     */
+    fun importGpxFromUri(context: Context, uri: Uri, maxBytes: Long = MAX_IMPORT_BYTES): File? =
+        importGpxRouteFromUri(context, uri, maxBytes)?.file
 
     fun summarizeGpxFile(file: File): GpxRouteSummary = summarizePoints(parseGpxFile(file))
 
@@ -363,7 +440,7 @@ object GpxExporter {
 
     /**
      * Scans the public Download folder and external app storage (`/sdcard/Android/data/cz.offgrid.maps/files/tracks`)
-     * and automatically imports newly added .gpx routes unless previously deleted by the user.
+     * and automatically imports newly added valid `.gpx` routes unless previously deleted by the user.
      */
     private fun syncExternalGpxDirectories(context: Context, internalTracksDir: File) {
         val deletedNames = getDeletedTrackNames(internalTracksDir)
@@ -378,7 +455,9 @@ object GpxExporter {
 
         for (extDir in candidateDirs) {
             val files = try {
-                extDir.listFiles { f -> f.isFile && f.extension.equals("gpx", ignoreCase = true) }
+                extDir.listFiles { f ->
+                    f.isFile && !f.name.startsWith(".") && f.extension.equals("gpx", ignoreCase = true)
+                }
             } catch (_: Exception) {
                 null
             } ?: continue
@@ -387,6 +466,12 @@ object GpxExporter {
                 if (deletedNames.contains(extFile.name)) continue
                 val target = File(internalTracksDir, extFile.name)
                 if (!target.exists() && extFile.length() in 1L..MAX_IMPORT_BYTES) {
+                    val signature = "${extFile.absolutePath}:${extFile.lastModified()}:${extFile.length()}"
+                    if (invalidExternalTrackSignatures.contains(signature)) continue
+                    if (parseGpxFile(extFile).isEmpty()) {
+                        invalidExternalTrackSignatures.add(signature)
+                        continue
+                    }
                     try {
                         extFile.copyTo(target, overwrite = false)
                     } catch (_: Exception) {
@@ -489,7 +574,7 @@ object GpxExporter {
                 override fun endElement(uri: String?, localName: String?, qName: String?) {
                     val name = qName ?: localName ?: return
                     if (inEleTag && name.equals("ele", ignoreCase = true)) {
-                        currentEle = eleBuf.toString().trim().toDoubleOrNull()
+                        currentEle = eleBuf.toString().trim().toDoubleOrNull()?.takeIf { it.isFinite() }
                         inEleTag = false
                     } else if (inPointTag && (name.equals("trkpt", ignoreCase = true) || name.equals("rtept", ignoreCase = true))) {
                         val lat = currentLat
@@ -517,14 +602,25 @@ object GpxExporter {
     }
 
     /**
-     * Deletes a saved .gpx file from internal storage and records its deletion in `.deleted_tracks`
-     * so it is not re-imported from `Download/OffGridMaps` during folder sync.
+     * Deletes a saved .gpx file from internal storage, removes any matching exported copy from
+     * `Download/OffGridMaps` (including Android 10+ [MediaStore.Downloads]), and records its
+     * deletion in `.deleted_tracks` so it is not re-imported during folder sync.
      */
-    fun deleteGpxFile(file: File): Boolean {
+    fun deleteGpxFile(file: File, context: Context? = null): Boolean {
         file.parentFile?.let { dir ->
             recordDeletedTrackName(dir, file.name)
         }
-        // Also remove any backup copy in public Download/OffGridMaps
+        if (context != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            try {
+                context.contentResolver.delete(
+                    MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                    "${MediaStore.MediaColumns.DISPLAY_NAME} = ?",
+                    arrayOf(file.name)
+                )
+            } catch (_: Exception) {
+            }
+        }
+        // Also remove any direct filesystem backup copy in public Download/OffGridMaps
         try {
             @Suppress("DEPRECATION")
             val dlDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)

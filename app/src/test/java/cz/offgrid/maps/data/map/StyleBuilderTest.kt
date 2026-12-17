@@ -180,4 +180,52 @@ class StyleBuilderTest {
             tempFile.delete()
         }
     }
+
+    @Test
+    fun escapeJsonString_andSanitizeTrailColour_preventJsonInjectionInStylesAndGeoJson() {
+        val escaped = StyleBuilder.escapeJsonString("""/sdcard/Maps/"quote"\back	tab""")
+        assertEquals("""/sdcard/Maps/\"quote\"\\back\ttab""", escaped)
+        // Verify embedding inside JSON string parses back to the exact original path
+        val parsed = org.json.JSONObject("""{"url":"$escaped"}""").getString("url")
+        assertEquals("""/sdcard/Maps/"quote"\back	tab""", parsed)
+
+        assertEquals("red", TrailTileManager.sanitizeTrailColour("red"))
+        assertEquals("via_ferrata-1", TrailTileManager.sanitizeTrailColour("via_ferrata-1"))
+        assertEquals("#FF3B30", TrailTileManager.sanitizeTrailColour("#FF3B30"))
+        assertEquals("other", TrailTileManager.sanitizeTrailColour("""red","injected":true,"x":""""))
+        assertEquals("other", TrailTileManager.sanitizeTrailColour("red\t[[0,0]]"))
+        assertEquals("other", TrailTileManager.sanitizeTrailColour(""))
+    }
+
+    @Test
+    fun createAmoledOutdoorStyle_supportsImperialAndMetricElevationLabels() {
+        fun findLayerTextField(styleJson: String, layerId: String): String {
+            val layers = org.json.JSONObject(styleJson).getJSONArray("layers")
+            for (i in 0 until layers.length()) {
+                val layer = layers.getJSONObject(i)
+                if (layer.getString("id") == layerId) {
+                    return layer.getJSONObject("layout").getJSONArray("text-field").toString()
+                }
+            }
+            fail("Missing layer: $layerId")
+            return ""
+        }
+
+        val metricJson = StyleBuilder.createAmoledOutdoorStyle(null, cz.offgrid.maps.domain.model.UnitSystem.METRIC)
+        val imperialJson = StyleBuilder.createAmoledOutdoorStyle(null, cz.offgrid.maps.domain.model.UnitSystem.IMPERIAL)
+
+        // Default metric retains meters on contour and peak layers
+        assertTrue(findLayerTextField(metricJson, StyleBuilder.LAYER_CONTOUR_LABELS).contains(" m"))
+        assertTrue(findLayerTextField(metricJson, StyleBuilder.LAYER_CUSTOM_CONTOUR_LABELS).contains(" m"))
+        assertTrue(findLayerTextField(metricJson, StyleBuilder.LAYER_MOUNTAIN_PEAKS).contains(" m)"))
+
+        // Imperial produces valid JSON with nearest-10-ft contours and nearest-1-ft peaks
+        val impContour = findLayerTextField(imperialJson, StyleBuilder.LAYER_CONTOUR_LABELS)
+        val impCustomContour = findLayerTextField(imperialJson, StyleBuilder.LAYER_CUSTOM_CONTOUR_LABELS)
+        val impPeak = findLayerTextField(imperialJson, StyleBuilder.LAYER_MOUNTAIN_PEAKS)
+        assertTrue(impContour.contains("0.328084") && impContour.contains(" ft"))
+        assertTrue(impCustomContour.contains("0.328084") && impCustomContour.contains(" ft"))
+        assertTrue(impPeak.contains("3.28084") && impPeak.contains(" ft)"))
+        assertFalse(impPeak.contains(" m)"))
+    }
 }

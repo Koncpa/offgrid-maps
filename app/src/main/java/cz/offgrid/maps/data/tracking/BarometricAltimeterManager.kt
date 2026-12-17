@@ -284,16 +284,80 @@ class BarometricAltimeterManager(
             return wgs84AltitudeMeters - geoidUndulationMeters
         }
 
+        // NGA EGM2008 fully normalized spherical harmonic coefficients (n = 2..6) relative to WGS84 ellipsoid
+        private val EGM2008_N = intArrayOf(
+            2, 2, 2,
+            3, 3, 3, 3,
+            4, 4, 4, 4, 4,
+            5, 5, 5, 5, 5, 5,
+            6, 6, 6, 6, 6, 6, 6
+        )
+        private val EGM2008_M = intArrayOf(
+            0, 1, 2,
+            0, 1, 2, 3,
+            0, 1, 2, 3, 4,
+            0, 1, 2, 3, 4, 5,
+            0, 1, 2, 3, 4, 5, 6
+        )
+        private val EGM2008_C = doubleArrayOf(
+            4.31e-9, -0.0002066e-6, 2.4393835e-6,
+            0.9571612e-6, 2.0304620e-6, 0.9047878e-6, 0.7213217e-6,
+            -0.2465115e-6, -0.5361573e-6, 0.3505016e-6, 0.9908567e-6, -0.1885196e-6,
+            0.0686702e-6, -0.0629211e-6, 0.6520780e-6, -0.4518471e-6, -0.2953287e-6, 0.1748117e-6,
+            -0.1499539e-6, -0.0759164e-6, 0.0486711e-6, 0.0572394e-6, -0.0860220e-6, -0.2671660e-6, 0.0094754e-6
+        )
+        private val EGM2008_S = doubleArrayOf(
+            0.0, 0.0013844e-6, -1.4002737e-6,
+            0.0, 0.2482004e-6, -0.6190054e-6, 1.4143492e-6,
+            0.0, -0.4735673e-6, 0.6624800e-6, -0.2009567e-6, 0.3088038e-6,
+            0.0, -0.0943698e-6, -0.3233531e-6, -0.2149554e-6, 0.0498070e-6, -0.6693999e-6,
+            0.0, 0.0265166e-6, -0.3737931e-6, 0.0089432e-6, -0.4714234e-6, -0.5364889e-6, -0.2373818e-6
+        )
+
         /**
-         * Computes the EGM2008 geoid undulation $N(\varphi, \lambda)$ in meters for Central Europe.
-         * Accuracy relative to the full EGM2008 grid across Czechia is +-0.3 m.
+         * Computes the EGM2008 geoid undulation $N(\varphi, \lambda)$ in meters worldwide:
+         * - Inside Central Europe (`45..55°N, 8..24°E`), uses a regional planar fit accurate to `±0.3 m`.
+         * - Worldwide (Americas, Western Alps, Asia, Oceania), evaluates the degree-6 NGA EGM2008
+         *   spherical harmonic expansion so watches pre-Android 14 avoid 30–90 m WGS84 ellipsoid errors.
          */
         fun estimateEgm2008GeoidUndulationMeters(latitude: Double, longitude: Double): Double {
-            if (latitude !in 45.0..55.0 || longitude !in 8.0..24.0) {
-                return 0.0
+            if (!latitude.isFinite() || !longitude.isFinite()) return 0.0
+            if (latitude in 45.0..55.0 && longitude in 8.0..24.0) {
+                return (44.55 + 0.42 * (latitude - 49.15) - 0.82 * (longitude - 16.35))
+                    .coerceIn(38.0, 52.0)
             }
-            return (44.55 + 0.42 * (latitude - 49.15) - 0.82 * (longitude - 16.35))
-                .coerceIn(38.0, 52.0)
+
+            val phi = Math.toRadians(latitude.coerceIn(-90.0, 90.0))
+            val lam = Math.toRadians(longitude)
+            val sinLat = kotlin.math.sin(phi)
+            val cosLat = kotlin.math.sqrt((1.0 - sinLat * sinLat).coerceAtLeast(0.0))
+
+            // Fully normalized associated Legendre polynomials P_{n,m}(sin(phi)) for n = 0..6
+            val p = DoubleArray(49)
+            p[0] = 1.0
+            p[7] = kotlin.math.sqrt(3.0) * sinLat
+            p[8] = kotlin.math.sqrt(3.0) * cosLat
+            for (n in 2..6) {
+                p[n * 7 + n] = kotlin.math.sqrt((2.0 * n + 1.0) / (2.0 * n)) * cosLat * p[(n - 1) * 7 + (n - 1)]
+                p[n * 7 + (n - 1)] = kotlin.math.sqrt(2.0 * n + 1.0) * sinLat * p[(n - 1) * 7 + (n - 1)]
+                for (m in 0..(n - 2)) {
+                    val nn = (n * n).toDouble()
+                    val mm = (m * m).toDouble()
+                    val n1 = ((n - 1) * (n - 1)).toDouble()
+                    val a = kotlin.math.sqrt((4.0 * nn - 1.0) / (nn - mm))
+                    val b = kotlin.math.sqrt(((2.0 * n + 1.0) * (n1 - mm)) / ((2.0 * n - 3.0) * (nn - mm)))
+                    p[n * 7 + m] = a * sinLat * p[(n - 1) * 7 + m] - b * p[(n - 2) * 7 + m]
+                }
+            }
+
+            var sum = 0.0
+            for (k in EGM2008_N.indices) {
+                val n = EGM2008_N[k]
+                val m = EGM2008_M[k]
+                val mLam = m * lam
+                sum += (EGM2008_C[k] * kotlin.math.cos(mLam) + EGM2008_S[k] * kotlin.math.sin(mLam)) * p[n * 7 + m]
+            }
+            return (6_371_000.0 * sum).coerceIn(-110.0, 90.0)
         }
     }
 }

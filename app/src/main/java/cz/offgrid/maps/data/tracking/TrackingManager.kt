@@ -7,6 +7,63 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlin.math.*
 
 /**
+ * Persistent-style immutable random-access list backed by fixed 64-element chunks so appending
+ * a new GPS fix copies at most 64 references (`O(1)`) instead of copying the entire multi-hour track (`O(N)`).
+ */
+internal class ChunkedTrackList private constructor(
+    private val fullChunks: Array<Array<TrackPoint>>,
+    private val tail: Array<TrackPoint>
+) : AbstractList<TrackPoint>(), RandomAccess {
+
+    override val size: Int = fullChunks.size * CHUNK_SIZE + tail.size
+
+    override fun get(index: Int): TrackPoint {
+        if (index < 0 || index >= size) {
+            throw IndexOutOfBoundsException("index=$index, size=$size")
+        }
+        val chunkIdx = index ushr CHUNK_SHIFT
+        val offset = index and CHUNK_MASK
+        return if (chunkIdx < fullChunks.size) fullChunks[chunkIdx][offset] else tail[offset]
+    }
+
+    fun append(point: TrackPoint): ChunkedTrackList {
+        val nextTailSize = tail.size + 1
+        return if (nextTailSize == CHUNK_SIZE) {
+            val sealedChunk = Array(CHUNK_SIZE) { i -> if (i < tail.size) tail[i] else point }
+            val nextFull = Array(fullChunks.size + 1) { i ->
+                if (i < fullChunks.size) fullChunks[i] else sealedChunk
+            }
+            ChunkedTrackList(nextFull, EMPTY_CHUNK)
+        } else {
+            val nextTail = Array(nextTailSize) { i -> if (i < tail.size) tail[i] else point }
+            ChunkedTrackList(fullChunks, nextTail)
+        }
+    }
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is List<*>) return false
+        if (size != other.size) return false
+        return super.equals(other)
+    }
+
+    override fun hashCode(): Int = super.hashCode()
+
+    companion object {
+        private const val CHUNK_SHIFT = 6
+        internal const val CHUNK_SIZE = 1 shl CHUNK_SHIFT // 64
+        private const val CHUNK_MASK = CHUNK_SIZE - 1
+        private val EMPTY_CHUNK: Array<TrackPoint> = emptyArray()
+        private val EMPTY_FULL: Array<Array<TrackPoint>> = emptyArray()
+
+        val EMPTY = ChunkedTrackList(EMPTY_FULL, EMPTY_CHUNK)
+
+        fun singleton(point: TrackPoint): ChunkedTrackList =
+            ChunkedTrackList(EMPTY_FULL, arrayOf(point))
+    }
+}
+
+/**
  * Central state manager for track recording, barometric elevation gain, and GPX route navigation.
  */
 object TrackingManager {
@@ -17,7 +74,8 @@ object TrackingManager {
     private val _recordingStartMillis = MutableStateFlow(0L)
     val recordingStartMillis: StateFlow<Long> = _recordingStartMillis.asStateFlow()
 
-    private val _trackPoints = MutableStateFlow<List<TrackPoint>>(emptyList())
+    private var chunkedTrackPoints: ChunkedTrackList = ChunkedTrackList.EMPTY
+    private val _trackPoints = MutableStateFlow<List<TrackPoint>>(ChunkedTrackList.EMPTY)
     val trackPoints: StateFlow<List<TrackPoint>> = _trackPoints.asStateFlow()
 
     private val _totalDistanceMeters = MutableStateFlow(0.0)
@@ -47,9 +105,21 @@ object TrackingManager {
     private val _isOffRoute = MutableStateFlow(false)
     val isOffRoute: StateFlow<Boolean> = _isOffRoute.asStateFlow()
 
+    private val _pendingCameraFocus = MutableStateFlow<TrackPoint?>(null)
+    val pendingCameraFocus: StateFlow<TrackPoint?> = _pendingCameraFocus.asStateFlow()
+
+    fun requestCameraFocus(point: TrackPoint?) {
+        _pendingCameraFocus.value = point
+    }
+
+    fun consumePendingCameraFocus() {
+        _pendingCameraFocus.value = null
+    }
+
     fun setTrackingActive(active: Boolean) {
         if (active && !_isTracking.value) {
-            _trackPoints.value = emptyList()
+            chunkedTrackPoints = ChunkedTrackList.EMPTY
+            _trackPoints.value = chunkedTrackPoints
             _totalDistanceMeters.value = 0.0
             _totalAscentMeters.value = 0.0
             referenceAltitudeForAscent = _currentAltitudeMeters.value
@@ -59,18 +129,20 @@ object TrackingManager {
 
             _currentLocation.value?.let { startPt ->
                 val alt = _currentAltitudeMeters.value ?: startPt.altitudeMeters
-                _trackPoints.value = listOf(
+                chunkedTrackPoints = ChunkedTrackList.singleton(
                     startPt.copy(
                         altitudeMeters = alt,
                         timestampMillis = System.currentTimeMillis()
                     )
                 )
+                _trackPoints.value = chunkedTrackPoints
             }
         } else if (!active) {
             _isTracking.value = false
             // Clear the live recorded polyline and session counters after GPX export
             // so the finished orange trace disappears from the map until a new route is loaded.
-            _trackPoints.value = emptyList()
+            chunkedTrackPoints = ChunkedTrackList.EMPTY
+            _trackPoints.value = chunkedTrackPoints
             _totalDistanceMeters.value = 0.0
             _totalAscentMeters.value = 0.0
             referenceAltitudeForAscent = _currentAltitudeMeters.value
@@ -131,6 +203,8 @@ object TrackingManager {
     private var plannedSuffixDistanceMeters: DoubleArray = DoubleArray(0)
     @Volatile
     private var plannedSuffixAscentMeters: DoubleArray = DoubleArray(0)
+    @Volatile
+    private var activeRouteProgressIdx: Int = 0
 
     /**
      * Sets or clears the active planned GPX route for map navigation and precomputes cumulative
@@ -155,6 +229,7 @@ object TrackingManager {
             plannedSuffixDistanceMeters = DoubleArray(0)
             plannedSuffixAscentMeters = DoubleArray(0)
         }
+        activeRouteProgressIdx = 0
         _plannedRouteName.value = name
         _plannedRoutePoints.value = points
         _isOffRoute.value = false
@@ -267,7 +342,8 @@ object TrackingManager {
             return
         }
 
-        val previous = _trackPoints.value.lastOrNull()
+        val currentTrack = chunkedTrackPoints
+        val previous = if (currentTrack.isEmpty()) null else currentTrack[currentTrack.size - 1]
         if (previous != null) {
             val delta = calculateDistanceMeters(
                 previous.latitude, previous.longitude,
@@ -286,7 +362,8 @@ object TrackingManager {
             _totalDistanceMeters.value += delta
         }
 
-        _trackPoints.value = _trackPoints.value + enrichedPoint
+        chunkedTrackPoints = currentTrack.append(enrichedPoint)
+        _trackPoints.value = chunkedTrackPoints
     }
 
     /**
@@ -294,7 +371,8 @@ object TrackingManager {
      */
     fun clearTrack() {
         _isTracking.value = false
-        _trackPoints.value = emptyList()
+        chunkedTrackPoints = ChunkedTrackList.EMPTY
+        _trackPoints.value = chunkedTrackPoints
         _totalDistanceMeters.value = 0.0
         _totalAscentMeters.value = 0.0
         _currentAltitudeMeters.value = null
@@ -306,7 +384,9 @@ object TrackingManager {
         _plannedRoutePoints.value = emptyList()
         plannedSuffixDistanceMeters = DoubleArray(0)
         plannedSuffixAscentMeters = DoubleArray(0)
+        activeRouteProgressIdx = 0
         _isOffRoute.value = false
+        _pendingCameraFocus.value = null
     }
 
     /**
@@ -322,14 +402,20 @@ object TrackingManager {
         if (route.size == 1) {
             return calculateDistanceMeters(lat, lon, route[0].latitude, route[0].longitude)
         }
-        var minDist = Double.MAX_VALUE
+        val metersPerDegLon = 111319.5 * cos(Math.toRadians(lat))
+        var minDistSq = Double.POSITIVE_INFINITY
         for (i in 0 until route.size - 1) {
             val a = route[i]
             val b = route[i + 1]
-            val d = calculateDistanceToSegmentMeters(lat, lon, a.latitude, a.longitude, b.latitude, b.longitude)
-            if (d < minDist) minDist = d
+            val dSq = calculateDistanceToSegmentSquaredMeters(
+                lat, lon, a.latitude, a.longitude, b.latitude, b.longitude, metersPerDegLon
+            )
+            if (dSq < minDistSq) {
+                minDistSq = dSq
+                if (minDistSq == 0.0) return 0.0
+            }
         }
-        return minDist
+        return sqrt(minDistSq)
     }
 
     /**
@@ -340,10 +426,19 @@ object TrackingManager {
         aLat: Double, aLon: Double,
         bLat: Double, bLon: Double
     ): Double {
-        val cosLat = cos(Math.toRadians(pLat))
-        val metersPerDegLat = 111132.0
-        val metersPerDegLon = 111319.5 * cosLat
+        val metersPerDegLon = 111319.5 * cos(Math.toRadians(pLat))
+        return sqrt(
+            calculateDistanceToSegmentSquaredMeters(pLat, pLon, aLat, aLon, bLat, bLon, metersPerDegLon)
+        )
+    }
 
+    private fun calculateDistanceToSegmentSquaredMeters(
+        pLat: Double, pLon: Double,
+        aLat: Double, aLon: Double,
+        bLat: Double, bLon: Double,
+        metersPerDegLon: Double
+    ): Double {
+        val metersPerDegLat = 111132.0
         val ax = (aLon - pLon) * metersPerDegLon
         val ay = (aLat - pLat) * metersPerDegLat
         val bx = (bLon - pLon) * metersPerDegLon
@@ -353,13 +448,13 @@ object TrackingManager {
         val dy = by - ay
         val lenSq = dx * dx + dy * dy
         if (lenSq < 1e-6) {
-            return hypot(ax, ay)
+            return ax * ax + ay * ay
         }
         // Projection of origin P(0,0) onto segment AB: t = -(A · (B - A)) / |B - A|^2
         val t = (-(ax * dx + ay * dy) / lenSq).coerceIn(0.0, 1.0)
         val projX = ax + t * dx
         val projY = ay + t * dy
-        return hypot(projX, projY)
+        return projX * projX + projY * projY
     }
 
     /**
@@ -373,11 +468,11 @@ object TrackingManager {
         val dLat = Math.toRadians(lat2 - lat1)
         val dLon = Math.toRadians(lon2 - lon1)
 
-        val a = sin(dLat / 2).pow(2) +
+        val a = (sin(dLat / 2).pow(2) +
                 cos(Math.toRadians(lat1)) * cos(Math.toRadians(lat2)) *
-                sin(dLon / 2).pow(2)
+                sin(dLon / 2).pow(2)).coerceIn(0.0, 1.0)
 
-        val c = 2 * atan2(sqrt(a), sqrt(1 - a))
+        val c = 2 * atan2(sqrt(a), sqrt(1.0 - a))
         return earthRadiusMeters * c
     }
 
@@ -399,7 +494,8 @@ object TrackingManager {
 
     /**
      * Computes remaining distance (km) and remaining positive ascent (m) along the active planned GPX route
-     * from the vertex closest to [currentLat], [currentLon] to the finish using precomputed suffix tables.
+     * using precomputed suffix tables, while tracking forward progress along loop / out-and-back routes
+     * so standing near a shared start/finish trailhead does not prematurely snap to index `N-1` (0.0 km).
      */
     fun calculateRemainingRouteStats(currentLat: Double, currentLon: Double): Pair<Double, Int>? {
         val route = _plannedRoutePoints.value
@@ -411,19 +507,50 @@ object TrackingManager {
         val metersPerDegLat = 111132.0
         val metersPerDegLon = 111319.5 * cosLat
 
-        var closestIdx = 0
-        var minDistSq = Double.POSITIVE_INFINITY
+        val totalRouteMeters = suffixDist[0]
+        val clampedProgressIdx = activeRouteProgressIdx.coerceIn(0, route.lastIndex)
+        val progressAlongMeters = totalRouteMeters - suffixDist[clampedProgressIdx]
+        val windowMinMeters = progressAlongMeters - 150.0
+        val windowMaxMeters = progressAlongMeters + 600.0
+
+        var globalClosestIdx = 0
+        var globalMinDistSq = Double.POSITIVE_INFINITY
+        var windowClosestIdx = -1
+        var windowMinDistSq = Double.POSITIVE_INFINITY
+
         for (i in route.indices) {
             val pt = route[i]
             val dy = (pt.latitude - currentLat) * metersPerDegLat
             val dx = (pt.longitude - currentLon) * metersPerDegLon
             val distSq = dx * dx + dy * dy
-            if (distSq < minDistSq) {
-                minDistSq = distSq
-                closestIdx = i
+            if (distSq < globalMinDistSq) {
+                globalMinDistSq = distSq
+                globalClosestIdx = i
+            }
+            val alongMeters = totalRouteMeters - suffixDist[i]
+            if (alongMeters in windowMinMeters..windowMaxMeters && distSq < windowMinDistSq) {
+                windowMinDistSq = distSq
+                windowClosestIdx = i
             }
         }
 
-        return (suffixDist[closestIdx] / 1000.0) to suffixAsc[closestIdx].roundToInt()
+        // Prefer the local along-route progress window whenever the hiker is within 50 m of it
+        // (protects loop trailheads, figure-8 crossings, and out-and-back summits), falling back
+        // to a global snap if the hiker joins the route mid-way or shortcuts > 600 m ahead.
+        val chosenIdx: Int
+        val chosenDistSq: Double
+        if (windowClosestIdx >= 0 && windowMinDistSq <= 50.0 * 50.0) {
+            chosenIdx = windowClosestIdx
+            chosenDistSq = windowMinDistSq
+        } else {
+            chosenIdx = globalClosestIdx
+            chosenDistSq = globalMinDistSq
+        }
+
+        if (chosenDistSq <= 80.0 * 80.0) {
+            activeRouteProgressIdx = chosenIdx
+        }
+
+        return (suffixDist[chosenIdx] / 1000.0) to suffixAsc[chosenIdx].roundToInt()
     }
 }

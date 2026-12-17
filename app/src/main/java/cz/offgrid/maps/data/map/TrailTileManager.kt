@@ -79,6 +79,10 @@ object TrailTileManager {
     private const val INDEX_MARKER = ".indexed_v1"
     internal const val TILE_LAT_DEG = 0.15
     internal const val TILE_LON_DEG = 0.20
+    private val SAFE_TRAIL_COLOUR_REGEX = Regex("^[A-Za-z0-9_#-]{1,32}$")
+
+    internal fun sanitizeTrailColour(raw: String): String =
+        if (SAFE_TRAIL_COLOUR_REGEX.matches(raw)) raw else "other"
 
     internal fun cellX(lon: Double): Int = floor(lon / TILE_LON_DEG).toInt()
     internal fun cellY(lat: Double): Int = floor(lat / TILE_LAT_DEG).toInt()
@@ -182,7 +186,7 @@ object TrailTileManager {
                                 val start = cIdx + colourMarker.length
                                 val end = hdr.indexOf('"', start)
                                 if (end > start) {
-                                    currentColour = hdr.substring(start, end)
+                                    currentColour = sanitizeTrailColour(hdr.substring(start, end))
                                 }
                             }
                             inCoordsArray = true
@@ -326,7 +330,7 @@ object TrailTileManager {
                             for (row in lines) {
                                 val tab = row.indexOf('\t')
                                 if (tab <= 0 || tab + 1 >= row.length) continue
-                                val colour = row.substring(0, tab)
+                                val colour = sanitizeTrailColour(row.substring(0, tab))
                                 val lineJson = row.substring(tab + 1)
                                 byColour.getOrPut(colour) { LinkedHashSet() }.add(lineJson)
                             }

@@ -66,6 +66,9 @@ import cz.offgrid.maps.data.tracking.GpxExporter
 import cz.offgrid.maps.data.tracking.LiveGpsManager
 import cz.offgrid.maps.data.tracking.LocationTrackingService
 import cz.offgrid.maps.data.tracking.TrackingManager
+import cz.offgrid.maps.domain.model.UnitFormatter
+import cz.offgrid.maps.domain.model.UnitPreference
+import cz.offgrid.maps.domain.model.UnitSystem
 import cz.offgrid.maps.presentation.theme.*
 import cz.offgrid.maps.presentation.ui.map.MapLibreMapView
 import kotlinx.coroutines.Dispatchers
@@ -78,12 +81,9 @@ import org.maplibre.android.camera.CameraUpdateFactory
 import org.maplibre.android.geometry.LatLng
 import org.maplibre.android.maps.MapLibreMap
 import java.io.File
-import java.util.Locale
 import kotlin.math.cos
 import kotlin.math.pow
 import kotlin.math.roundToInt
-
-private val SCALE_BAR_STEPS = intArrayOf(20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000)
 
 private val CONTINENT_ORDER = listOf(
     "Europe",
@@ -170,6 +170,10 @@ fun MapScreen(
     // Note: on the main map, hardware Back exits cleanly (Wear OS WQ-N1) while windowSwipeToDismiss=false
     // protects map panning. Inside GpxRoutePickerOverlay, both hardware Back and swipe-right step back / dismiss.
     var isScreenVisible by remember { mutableStateOf(true) }
+    var unitPreference by remember { mutableStateOf(OfflineRegionHelper.loadUnitPreference(context)) }
+    val unitSystem = remember(unitPreference, isScreenVisible) {
+        OfflineRegionHelper.resolveUnitSystem(context, unitPreference)
+    }
 
     // Start on user's last known position (or nearest saved region / fallback)
     var activeLocation by remember {
@@ -223,6 +227,7 @@ fun MapScreen(
     val plannedRouteName by TrackingManager.plannedRouteName.collectAsState()
     val isOffRoute by TrackingManager.isOffRoute.collectAsState()
     val lastSavedSummary by TrackingManager.lastSavedSummary.collectAsState()
+    val pendingCameraFocus by TrackingManager.pendingCameraFocus.collectAsState()
     val offlineStatus by OfflineRegionHelper.statusText.collectAsState()
     val isOfflineReady by OfflineRegionHelper.isOfflineReady.collectAsState()
     val isSavedRegionsLoaded by OfflineRegionHelper.isSavedRegionsLoaded.collectAsState()
@@ -236,6 +241,19 @@ fun MapScreen(
     var maplibreMapInstance by remember { mutableStateOf<MapLibreMap?>(null) }
     var dismissOfflinePrompt by remember {
         mutableStateOf(OfflineRegionHelper.isOfflinePromptDismissed(context))
+    }
+
+    // Center camera on externally imported GPX routes (Quick Share / Bluetooth / Mapy.com ACTION_VIEW)
+    LaunchedEffect(pendingCameraFocus, maplibreMapInstance) {
+        val focusPt = pendingCameraFocus
+        val map = maplibreMapInstance
+        if (focusPt != null && map != null) {
+            isFollowingGps = false
+            val targetLatLng = LatLng(focusPt.latitude, focusPt.longitude)
+            zoomLevel = 13.5f
+            map.moveCamera(CameraUpdateFactory.newLatLngZoom(targetLatLng, 13.5))
+            TrackingManager.consumePendingCameraFocus()
+        }
     }
 
     // Haptic alert on the wrist when deviating from the planned GPX route (> 60 m)
@@ -304,12 +322,12 @@ fun MapScreen(
     ) { uri ->
         if (uri != null) {
             coroutineScope.launch {
-                val (importedFile, points) = withContext(Dispatchers.IO) {
-                    val file = GpxExporter.importGpxFromUri(context, uri)
-                    val pts = if (file != null) GpxExporter.parseGpxFile(file) else emptyList()
-                    file to pts
+                val imported = withContext(Dispatchers.IO) {
+                    GpxExporter.importGpxRouteFromUri(context, uri)
                 }
-                if (importedFile != null) {
+                if (imported != null) {
+                    val importedFile = imported.file
+                    val points = imported.points
                     if (points.isNotEmpty()) {
                         TrackingManager.setPlannedRoute(importedFile.nameWithoutExtension, points)
                         isFollowingGps = false
@@ -391,6 +409,7 @@ fun MapScreen(
             trackPoints = trackPoints,
             plannedRoutePoints = plannedRoutePoints,
             mbtilesFile = defaultMapFile,
+            unitSystem = unitSystem,
             modifier = Modifier.fillMaxSize(),
             onUserPanGesture = {
                 isFollowingGps = false
@@ -449,7 +468,7 @@ fun MapScreen(
             Spacer(modifier = Modifier.width(5.dp))
 
             val displayAltitude = currentAltitudeMeters ?: latestGpsPoint?.altitudeMeters
-            val altitudeText = displayAltitude?.let { "▲ ${it.roundToInt()} m" }
+            val altitudeText = displayAltitude?.let { "▲ ${UnitFormatter.formatElevation(it, unitSystem)}" }
             val pillLabel = if (offlineStatus.startsWith("DL")) {
                 offlineStatus
             } else {
@@ -485,7 +504,7 @@ fun MapScreen(
                     .padding(horizontal = 7.dp, vertical = 2.dp)
             ) {
                 Text(
-                    text = "Off route (>60 m)",
+                    text = "Off route (>${UnitFormatter.formatOffRouteThreshold(60.0, unitSystem)})",
                     color = TrailRed,
                     fontSize = 8.5.sp,
                     fontWeight = FontWeight.Bold,
@@ -505,11 +524,7 @@ fun MapScreen(
                     .padding(horizontal = 7.dp, vertical = 2.dp)
             ) {
                 Text(
-                    text = "%.2f km • ↑%d m".format(
-                        Locale.US,
-                        totalDistanceMeters / 1000.0,
-                        totalAscentMeters.roundToInt()
-                    ),
+                    text = "${UnitFormatter.formatTrackDistance(totalDistanceMeters, unitSystem)} • ↑${UnitFormatter.formatElevation(totalAscentMeters, unitSystem)}",
                     color = OutdoorTextPrimary,
                     fontSize = 8.5.sp,
                     fontWeight = FontWeight.Bold,
@@ -527,7 +542,8 @@ fun MapScreen(
             ) {
                 MapScaleBar(
                     latitude = activeLocation.latitude,
-                    zoomLevel = zoomLevel
+                    zoomLevel = zoomLevel,
+                    unitSystem = unitSystem
                 )
             }
         }
@@ -827,7 +843,7 @@ fun MapScreen(
                     }
                     coroutineScope.launch {
                         availableGpxFiles = withContext(Dispatchers.IO) {
-                            GpxExporter.deleteGpxFile(file)
+                            GpxExporter.deleteGpxFile(file, context)
                             GpxExporter.listSavedGpxFiles(context)
                         }
                     }
@@ -879,6 +895,14 @@ fun MapScreen(
                     view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
                     OfflineRegionHelper.deleteOfflineRegion(context, region.id)
                 },
+                unitPreference = unitPreference,
+                unitSystem = unitSystem,
+                onToggleUnitPreference = {
+                    view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                    val next = unitPreference.next()
+                    unitPreference = next
+                    OfflineRegionHelper.setUnitPreference(context, next)
+                },
                 onDismiss = {
                     showGpxPicker = false
                 }
@@ -893,14 +917,14 @@ fun MapScreen(
 @Composable
 private fun MapScaleBar(
     latitude: Double,
-    zoomLevel: Float
+    zoomLevel: Float,
+    unitSystem: UnitSystem = UnitSystem.METRIC
 ) {
     val metersPerDp = (156543.03392 * cos(Math.toRadians(latitude))) / 2.0.pow(zoomLevel.toDouble())
     val targetMeters = metersPerDp * 34.0
 
-    val chosenMeters = SCALE_BAR_STEPS.minByOrNull { kotlin.math.abs(it - targetMeters) } ?: 200
+    val (chosenMeters, label) = UnitFormatter.pickScaleBarStep(targetMeters, unitSystem)
     val barWidthDp = (chosenMeters / metersPerDp).coerceIn(22.0, 44.0).dp
-    val label = if (chosenMeters >= 1000) "${chosenMeters / 1000} km" else "$chosenMeters m"
 
     Row(
         verticalAlignment = Alignment.CenterVertically,
@@ -957,6 +981,9 @@ private fun GpxRoutePickerOverlay(
     downloadError: String?,
     currentLat: Double,
     currentLon: Double,
+    unitPreference: UnitPreference,
+    unitSystem: UnitSystem,
+    onToggleUnitPreference: () -> Unit,
     onSelectFile: (File) -> Unit,
     onDeleteFile: (File) -> Unit,
     onRemoveActiveRoute: () -> Unit,
@@ -1037,10 +1064,10 @@ private fun GpxRoutePickerOverlay(
             catalogRegions
                 .filter { it.title !in savedByTitle }
                 .map { preset ->
-                    val distKm = (TrackingManager.calculateDistanceMeters(
+                    val distMeters = TrackingManager.calculateDistanceMeters(
                         currentLat, currentLon, preset.centerLat, preset.centerLon
-                    ) / 1000.0).roundToInt()
-                    preset to distKm
+                    )
+                    preset to distMeters
                 }
                 .sortedBy { it.second }
                 .take(2)
@@ -1306,9 +1333,14 @@ private fun GpxRoutePickerOverlay(
                                             .padding(horizontal = 10.dp, vertical = 6.5.dp),
                                         contentAlignment = Alignment.Center
                                     ) {
-                                        val kmStr = "%.1f".format(Locale.US, remainingRouteStats.first)
+                                        val ascentStr = UnitFormatter.formatElevation(remainingRouteStats.second.toDouble(), unitSystem)
+                                        val distStr = UnitFormatter.formatTrackDistance(
+                                            remainingRouteStats.first * 1000.0,
+                                            unitSystem,
+                                            decimals = 1
+                                        )
                                         Text(
-                                            text = "▲ +${remainingRouteStats.second} m · $kmStr km left",
+                                            text = "▲ +$ascentStr · $distStr left",
                                             color = TrailYellow,
                                             fontSize = 10.sp,
                                             fontWeight = FontWeight.Bold,
@@ -1438,6 +1470,7 @@ private fun GpxRoutePickerOverlay(
                                             distanceMeters = distM,
                                             cardinal = dir,
                                             accentColor = Color(0xFF00C8FF),
+                                            unitSystem = unitSystem,
                                             onClick = { onSelectPoi(poi) }
                                         )
                                     }
@@ -1457,6 +1490,7 @@ private fun GpxRoutePickerOverlay(
                                             distanceMeters = distM,
                                             cardinal = dir,
                                             accentColor = TrailYellow,
+                                            unitSystem = unitSystem,
                                             onClick = { onSelectPoi(poi) }
                                         )
                                     }
@@ -1476,6 +1510,7 @@ private fun GpxRoutePickerOverlay(
                                             distanceMeters = distM,
                                             cardinal = dir,
                                             accentColor = TrailGreen,
+                                            unitSystem = unitSystem,
                                             onClick = { onSelectPoi(poi) }
                                         )
                                     }
@@ -1582,12 +1617,12 @@ private fun GpxRoutePickerOverlay(
                                         color = TrailYellow
                                     )
                                 }
-                                items(nearbyRegions, key = { "nearby_${it.first.id}" }) { (preset, distKm) ->
+                                items(nearbyRegions, key = { "nearby_${it.first.id}" }) { (preset, distMeters) ->
                                     val isActiveDl = isDownloading && preset.title == activeDownloadTitle
                                     val isQueued = preset.id in queuedIds
                                     OfflinePresetRow(
                                         preset = preset,
-                                        subtitleOverride = "~$distKm km · ${preset.subtitle}",
+                                        subtitleOverride = "~${UnitFormatter.formatNearbyDistance(distMeters, unitSystem)} · ${preset.subtitle}",
                                         isSaved = false,
                                         isQueued = isQueued,
                                         isActiveDownload = isActiveDl,
@@ -1640,6 +1675,24 @@ private fun GpxRoutePickerOverlay(
                                     onClick = {
                                         currentPage = OverlayPage.MapsContinent(row.name)
                                     }
+                                )
+                            }
+
+                            item(key = "settings_header") {
+                                OverlaySectionHeader(
+                                    text = "SETTINGS",
+                                    color = OutdoorTextSecondary,
+                                    topPadding = 6.dp
+                                )
+                            }
+
+                            item(key = "units_toggle") {
+                                DrillDownFolderRow(
+                                    title = "Units",
+                                    subtitle = UnitFormatter.formatPreferenceLabel(unitPreference, unitSystem),
+                                    accentColor = TrailYellow,
+                                    trailingIcon = "⇄",
+                                    onClick = onToggleUnitPreference
                                 )
                             }
                         }
@@ -1834,6 +1887,7 @@ private fun DrillDownFolderRow(
     title: String,
     subtitle: String,
     accentColor: Color = TrailBlue,
+    trailingIcon: String = "›",
     onClick: () -> Unit
 ) {
     Row(
@@ -1874,10 +1928,12 @@ private fun DrillDownFolderRow(
             contentAlignment = Alignment.Center
         ) {
             Text(
-                text = "›",
+                text = trailingIcon,
                 color = accentColor,
-                fontSize = 14.sp,
-                fontWeight = FontWeight.Bold
+                fontSize = if (trailingIcon == "›") 14.sp else 11.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                softWrap = false
             )
         }
     }
@@ -2017,13 +2073,10 @@ private fun SurvivalPoiRow(
     distanceMeters: Double,
     cardinal: String,
     accentColor: Color,
+    unitSystem: UnitSystem = UnitSystem.METRIC,
     onClick: () -> Unit
 ) {
-    val distStr = if (distanceMeters < 1000.0) {
-        "${distanceMeters.roundToInt()} m"
-    } else {
-        "${"%.1f".format(Locale.US, distanceMeters / 1000.0)} km"
-    }
+    val distStr = UnitFormatter.formatShortDistance(distanceMeters, unitSystem)
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -2213,7 +2266,9 @@ internal fun computeRoundWatchLayoutMetrics(
  * Converts an azimuth in degrees (0..360) to an 8-wind cardinal direction abbreviation (N, NE, E, SE, S, SW, W, NW).
  */
 internal fun formatCompassCardinal(azimuthDeg: Float): String {
-    val index = ((azimuthDeg + 22.5f) / 45.0f).toInt() and 7
+    if (!azimuthDeg.isFinite()) return CARDINAL_DIRECTIONS[0]
+    val normalized = ((azimuthDeg % 360f) + 360f) % 360f
+    val index = ((normalized + 22.5f) / 45.0f).toInt() and 7
     return CARDINAL_DIRECTIONS[index]
 }
 

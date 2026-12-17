@@ -505,4 +505,89 @@ class TrackingManagerTest {
         )
         assertEquals(49.19012, TrackingManager.currentLocation.value!!.latitude, 0.000001)
     }
+
+    @Test
+    fun chunkedTrackList_preservesImmutableSnapshotsAcrossMultiChunkBoundaries() {
+        var list = ChunkedTrackList.EMPTY
+        val snapshots = mutableListOf<List<TrackPoint>>()
+        for (i in 0 until 205) {
+            list = list.append(TrackPoint(46.0 + i * 0.0001, 7.7 + i * 0.0001, timestampMillis = i.toLong()))
+            if (i == 0 || i == 63 || i == 64 || i == 128 || i == 204) {
+                snapshots.add(list)
+            }
+        }
+        assertEquals(listOf(1, 64, 65, 129, 205), snapshots.map { it.size })
+        // Earlier snapshots must remain 100% immutable after subsequent appends
+        assertEquals(64, snapshots[1].size)
+        assertEquals(63L, snapshots[1].last().timestampMillis)
+        for (i in 0 until 205) {
+            assertEquals(i.toLong(), list[i].timestampMillis)
+        }
+        assertEquals(list.toList(), list)
+        assertFalse(list.equals(snapshots[1]))
+    }
+
+    @Test
+    fun calculateRemainingRouteStats_handlesLoopRouteStartMidpointFinishWithoutSnappingToZeroAtStart() {
+        // Closed loop hike starting and ending at the exact same trailhead (49.000, 16.000):
+        // North 2.2 km -> East 2.2 km -> South 2.2 km -> West 2.2 km back to (49.000, 16.000)
+        val loop = buildList {
+            for (step in 0..20) add(TrackPoint(49.000 + step * 0.001, 16.000, altitudeMeters = 300.0 + step * 5.0))
+            for (step in 1..20) add(TrackPoint(49.020, 16.000 + step * 0.0015, altitudeMeters = 400.0 + step * 5.0))
+            for (step in 1..20) add(TrackPoint(49.020 - step * 0.001, 16.030, altitudeMeters = 500.0 - step * 5.0))
+            for (step in 1..20) add(TrackPoint(49.000, 16.030 - step * 0.0015, altitudeMeters = 400.0 - step * 5.0))
+        }
+        assertEquals(loop.first().latitude, loop.last().latitude, 1e-7)
+        assertEquals(loop.first().longitude, loop.last().longitude, 1e-7)
+
+        TrackingManager.setPlannedRoute("ClosedLoop", loop)
+
+        // 1. Standing right at the shared start/finish parking lot -> must report full ~8.8 km loop, NOT 0.0 km!
+        val atStart = TrackingManager.calculateRemainingRouteStats(49.00001, 16.00001)!!
+        assertTrue("Loop start must report full route (> 8 km), got ${atStart.first}", atStart.first > 8.0)
+        assertEquals(200, atStart.second)
+
+        // 2. Halfway around the loop at NE corner (49.020, 16.030) -> ~4.4 km and 0 m ascent remaining
+        val atHalfway = TrackingManager.calculateRemainingRouteStats(49.020, 16.030)!!
+        assertTrue("Halfway around loop should have ~4..5 km left, got ${atHalfway.first}", atHalfway.first in 3.8..5.0)
+        assertEquals(0, atHalfway.second)
+
+        // 3. Approaching finish on final western leg and arriving back at (49.000, 16.000) -> now snaps cleanly to 0.0 km!
+        TrackingManager.calculateRemainingRouteStats(49.000, 16.003)
+        val atFinish = TrackingManager.calculateRemainingRouteStats(49.00001, 16.00001)!!
+        assertEquals(0.0, atFinish.first, 0.05)
+    }
+
+    @Test
+    fun calculateDistanceMeters_isFiniteForAntipodalPoints_andCameraFocusLifecycleWorks() {
+        val antipodal = TrackingManager.calculateDistanceMeters(-90.0, 0.0, 90.0, 180.0)
+        assertTrue("Antipodal Haversine distance must be finite (~20,015 km), got $antipodal", antipodal.isFinite() && antipodal > 20_000_000.0)
+
+        val focusPt = TrackPoint(46.0207, 7.7491)
+        TrackingManager.requestCameraFocus(focusPt)
+        assertEquals(focusPt, TrackingManager.pendingCameraFocus.value)
+        TrackingManager.consumePendingCameraFocus()
+        assertNull(TrackingManager.pendingCameraFocus.value)
+    }
+
+    @Test
+    fun calculateMinDistanceToRouteMeters_matchesExactSegmentMinimumAndHandlesDegenerateSegment() {
+        val route = listOf(
+            TrackPoint(49.000, 16.000),
+            TrackPoint(49.000, 16.000), // degenerate zero-length segment
+            TrackPoint(49.005, 16.000),
+            TrackPoint(49.005, 16.010)
+        )
+        // Exact vertex -> 0.0 m
+        assertEquals(0.0, TrackingManager.calculateMinDistanceToRouteMeters(49.005, 16.000, route), 1e-6)
+        // Off-route point near second segment -> must match exact per-segment minimum
+        val pLat = 49.0025
+        val pLon = 16.0012
+        val expected = (0 until route.size - 1).minOf { i ->
+            TrackingManager.calculateDistanceToSegmentMeters(
+                pLat, pLon, route[i].latitude, route[i].longitude, route[i + 1].latitude, route[i + 1].longitude
+            )
+        }
+        assertEquals(expected, TrackingManager.calculateMinDistanceToRouteMeters(pLat, pLon, route), 1e-6)
+    }
 }

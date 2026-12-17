@@ -83,6 +83,34 @@ class OfflineRegionContextTest {
     }
 
     @Test
+    fun unitPreference_defaultsToAutoAndPersistsManualOverrides() {
+        assertEquals(
+            cz.offgrid.maps.domain.model.UnitPreference.AUTO,
+            OfflineRegionHelper.loadUnitPreference(context)
+        )
+
+        OfflineRegionHelper.setUnitPreference(context, cz.offgrid.maps.domain.model.UnitPreference.IMPERIAL)
+        assertEquals(
+            cz.offgrid.maps.domain.model.UnitPreference.IMPERIAL,
+            OfflineRegionHelper.loadUnitPreference(context)
+        )
+        assertEquals(
+            cz.offgrid.maps.domain.model.UnitSystem.IMPERIAL,
+            OfflineRegionHelper.resolveUnitSystem(context)
+        )
+
+        OfflineRegionHelper.setUnitPreference(context, cz.offgrid.maps.domain.model.UnitPreference.METRIC)
+        assertEquals(
+            cz.offgrid.maps.domain.model.UnitPreference.METRIC,
+            OfflineRegionHelper.loadUnitPreference(context)
+        )
+        assertEquals(
+            cz.offgrid.maps.domain.model.UnitSystem.METRIC,
+            OfflineRegionHelper.resolveUnitSystem(context)
+        )
+    }
+
+    @Test
     fun mapFileManager_listsMbtilesCaseInsensitivelyAndComputesTotalSize() {
         val mgr = MapFileManager(context)
         assertNull(mgr.getDefaultMap())
@@ -101,9 +129,14 @@ class OfflineRegionContextTest {
     @Test
     fun ensureLocalStyleServerUrl_servesValidStyleJsonOverLoopback() {
         val urlStr = OfflineRegionHelper.ensureLocalStyleServerUrl()
+        val parsedUrl = URL(urlStr)
         assertTrue("Local server must bind strictly to 127.0.0.1", urlStr.startsWith("http://127.0.0.1:"))
+        assertTrue(
+            "Local style URL must include a 32-hex-char per-process token, was: ${parsedUrl.path}",
+            Regex("^/[0-9a-f]{32}/style\\.json$").matches(parsedUrl.path)
+        )
 
-        val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+        val conn = (parsedUrl.openConnection() as HttpURLConnection).apply {
             connectTimeout = 3000
             readTimeout = 3000
         }
@@ -115,6 +148,19 @@ class OfflineRegionContextTest {
             assertTrue(json.getJSONObject("sources").has("offline_source"))
         } finally {
             conn.disconnect()
+        }
+
+        // Missing or wrong token must be rejected with 404
+        for (badPath in listOf("/style.json", "/00000000000000000000000000000000/style.json")) {
+            val badConn = (URL("http://127.0.0.1:${parsedUrl.port}$badPath").openConnection() as HttpURLConnection).apply {
+                connectTimeout = 3000
+                readTimeout = 3000
+            }
+            try {
+                assertEquals("Expected 404 for unauthorized path $badPath", 404, badConn.responseCode)
+            } finally {
+                badConn.disconnect()
+            }
         }
     }
 

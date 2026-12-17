@@ -114,4 +114,29 @@ class PoiTileManagerTest {
             pkgDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun indexPoiStreamToTiles_dropsOversizedFeatureWithoutCorruptingCellAndHandlesMultilineJson() {
+        val pkgDir = Files.createTempDirectory("poi_overflow_test").toFile()
+        try {
+            val hugeLabel = "A".repeat(20_000)
+            val oversizedPoi = """{"type":"Feature","properties":{"cat":"water","label":"$hugeLabel"},"geometry":{"type":"Point","coordinates":[13.79200,47.87200]}}"""
+            val prettyPoi = "{\n  \"type\":\"Feature\",\r\n  \"properties\":{\"cat\":\"shelter\",\"label\":\"Clean Hut\"},\n  \"geometry\":{\"type\":\"Point\",\"coordinates\":[13.79300,47.87300]}\n}"
+            val tilesDir = File(pkgDir, "poi_tiles")
+
+            PoiTileManager.indexPoiStreamToTiles(
+                ByteArrayInputStream("$oversizedPoi,$prettyPoi".toByteArray(StandardCharsets.UTF_8)),
+                tilesDir,
+                isFeatureCollection = false
+            )
+            File(tilesDir, ".indexed_v1").writeText("ok")
+
+            val geoJson = PoiTileManager.loadViewportPoisGeoJson(listOf(pkgDir), 47.872, 13.792)!!
+            val parsed = org.json.JSONObject(geoJson).getJSONArray("features")
+            assertEquals("Only the valid non-oversized POI must be indexed", 1, parsed.length())
+            assertEquals("Clean Hut", parsed.getJSONObject(0).getJSONObject("properties").getString("label"))
+        } finally {
+            pkgDir.deleteRecursively()
+        }
+    }
 }

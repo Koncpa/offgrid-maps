@@ -583,4 +583,199 @@ class OfflineRegionHelperTest {
         OfflineRegionHelper.removeFromDownloadQueue("non_existent_id")
         assertTrue(OfflineRegionHelper.queuedRegions.value.isEmpty())
     }
+
+    @Test
+    fun resolvePackageDirsForDeletion_andRedirectAndPackagePathGuards_preventOrphansAndUnsafeUrls() {
+        val tempDir = Files.createTempDirectory("offgrid_pkg_del").toFile()
+        try {
+            val tirolDir = File(tempDir, "at_tirol").apply { mkdirs() }
+            val yosemiteDir = File(tempDir, "us_ca_sierra").apply { mkdirs() }
+            val catalog = listOf(
+                OfflinePresetRegion("at_tirol", "Tyrol", "Alps", 47.26, 11.39, 0.8, 1.2, "AT", "Austria"),
+                OfflinePresetRegion("us_ca_sierra", "Sierra Nevada", "Yosemite", 37.74, -119.59, 1.0, 1.2, "US", "USA")
+            )
+
+            // 1. Direct Preset_<id>|Title metadata resolves package dir even if region_meta.json had no matching title
+            assertEquals("at_tirol", OfflineRegionHelper.extractPresetIdFromMetadata("Preset_at_tirol|Tyrol"))
+            assertNull(OfflineRegionHelper.extractPresetIdFromMetadata("Preset_../evil|Bad"))
+            assertNull(OfflineRegionHelper.extractPresetIdFromMetadata("Custom_47.26_11.39|Tyrol"))
+
+            val byMeta = OfflineRegionHelper.resolvePackageDirsForDeletion(
+                packagesBaseDir = tempDir,
+                regionTitle = "Renamed Title",
+                rawMetadata = "Preset_at_tirol|Renamed Title",
+                catalogRegions = emptyList(),
+                loadedPackageTitles = emptyList()
+            )
+            assertEquals(setOf(tirolDir), byMeta)
+
+            // 2. Legacy saved region without Preset_<id> prefix resolves deterministically via catalog title -> id!
+            val byCatalogTitle = OfflineRegionHelper.resolvePackageDirsForDeletion(
+                packagesBaseDir = tempDir,
+                regionTitle = "Sierra Nevada",
+                rawMetadata = "Custom_37.74_-119.59|Sierra Nevada",
+                catalogRegions = catalog,
+                loadedPackageTitles = emptyList()
+            )
+            assertEquals(setOf(yosemiteDir), byCatalogTitle)
+
+            // 3. packagePath validation & catalog sanitization
+            assertTrue(OfflineRegionHelper.isValidPackagePath("maps/cz/jihomoravsky_kraj"))
+            assertEquals(false, OfflineRegionHelper.isValidPackagePath("../secret/repo"))
+            assertEquals(false, OfflineRegionHelper.isValidPackagePath("/leading/slash"))
+            assertEquals(false, OfflineRegionHelper.isValidPackagePath("trailing/slash/"))
+            assertEquals(false, OfflineRegionHelper.isValidPackagePath("maps//double"))
+
+            val traversalCatalog = """
+                {
+                  "countries": [{
+                    "countryCode": "AT",
+                    "countryName": "Austria",
+                    "regions": [{
+                      "id": "at_tirol",
+                      "title": "Tyrol",
+                      "centerLat": 47.26,
+                      "centerLon": 11.39,
+                      "packagePath": "../../other_repo/secret"
+                    }]
+                  }]
+                }
+            """.trimIndent()
+            val sanitizedPreset = OfflineRegionHelper.parseCatalogJson(traversalCatalog)!!.single()
+            assertEquals("maps/at/at_tirol", sanitizedPreset.packagePath)
+
+            // 4. GitHub release redirect URL validation (HTTPS only, no private/loopback IPs or credentials)
+            assertTrue(OfflineRegionHelper.isSafeHttpsRedirectUrl("https://objects.githubusercontent.com/github-production-release-asset/123?sig=abc"))
+            assertEquals(false, OfflineRegionHelper.isSafeHttpsRedirectUrl("http://objects.githubusercontent.com/asset.zip"))
+            assertEquals(false, OfflineRegionHelper.isSafeHttpsRedirectUrl("https://127.0.0.1:8080/internal"))
+            assertEquals(false, OfflineRegionHelper.isSafeHttpsRedirectUrl("https://169.254.169.254/latest/meta-data"))
+            assertEquals(false, OfflineRegionHelper.isSafeHttpsRedirectUrl("https://192.168.1.1/admin"))
+            assertEquals(false, OfflineRegionHelper.isSafeHttpsRedirectUrl("https://token@objects.githubusercontent.com/a"))
+
+            // 5. Bounded region_meta.json writer deletes oversized output cleanly
+            val metaTarget = File(tempDir, "region_meta.json")
+            assertEquals(
+                false,
+                OfflineRegionHelper.writeBoundedStreamToFile(
+                    ByteArrayInputStream(ByteArray(2048) { 'x'.code.toByte() }),
+                    metaTarget,
+                    maxBytes = 512L
+                )
+            )
+            assertEquals(false, metaTarget.exists())
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun zipCapsRedirectBlockingCatalogCooldownAndTrailViewportGuard_workAsExpected() {
+        val tempDir = Files.createTempDirectory("offgrid_varb_test").toFile()
+        try {
+            // 1. RFC 1918 172.16.0.0/12 private IP block
+            assertEquals(false, OfflineRegionHelper.isSafeHttpsRedirectUrl("https://172.16.0.1/internal"))
+            assertEquals(false, OfflineRegionHelper.isSafeHttpsRedirectUrl("https://172.31.255.254/internal"))
+            assertTrue(OfflineRegionHelper.isSafeHttpsRedirectUrl("https://172.15.0.1/public"))
+            assertTrue(OfflineRegionHelper.isSafeHttpsRedirectUrl("https://172.32.0.1/public"))
+
+            // 2. ZIP entry count cap & duplicate entry deduplication & compressed byte cap
+            fun makeZip(entries: List<Pair<String, ByteArray>>): ByteArray = ByteArrayOutputStream().use { baos ->
+                ZipOutputStream(baos).use { zos ->
+                    for ((name, data) in entries) {
+                        zos.putNextEntry(ZipEntry(name))
+                        zos.write(data)
+                        zos.closeEntry()
+                    }
+                }
+                baos.toByteArray()
+            }
+            val manyEntriesZip = makeZip((1..5).map { "extra_$it.txt" to "hi".toByteArray() })
+            val tooManyRes = OfflineRegionHelper.extractPackageZip(
+                ByteArrayInputStream(manyEntriesZip),
+                tempDir,
+                maxEntries = 3
+            ) { true }
+            assertEquals(false, tooManyRes.trailsOk || tooManyRes.poisOk || tooManyRes.contoursOk)
+
+            val rawDupZip = makeZip(
+                listOf(
+                    "region_meta.json" to """{"title":"First"}""".toByteArray(),
+                    "region_meta.jsoX" to """{"title":"SecondOverwrite"}""".toByteArray()
+                )
+            )
+            // Patch placeholder filename byte ('X' -> 'n') in local/central headers to simulate a hostile duplicate-entry ZIP
+            val marker = "region_meta.jsoX".toByteArray(Charsets.US_ASCII)
+            val dupZip = rawDupZip.copyOf()
+            for (i in 0..(dupZip.size - marker.size)) {
+                if ((marker.indices).all { dupZip[i + it] == marker[it] }) {
+                    dupZip[i + marker.size - 1] = 'n'.code.toByte()
+                }
+            }
+            val dupDir = File(tempDir, "dup").apply { mkdirs() }
+            OfflineRegionHelper.extractPackageZip(ByteArrayInputStream(dupZip), dupDir) { false }
+            assertEquals("""{"title":"First"}""", File(dupDir, "region_meta.json").readText())
+
+            val bigCapRes = OfflineRegionHelper.extractPackageZip(
+                ByteArrayInputStream(dupZip),
+                File(tempDir, "cap").apply { mkdirs() },
+                maxCompressedBytes = 32L
+            ) { true }
+            assertEquals(false, bigCapRes.trailsOk || bigCapRes.poisOk || bigCapRes.contoursOk)
+
+            // 3. streamZipFromUrlWithImporter blocks 302 redirect to plaintext/loopback without following it
+            val server = java.net.ServerSocket(0, 5, java.net.InetAddress.getByName("127.0.0.1"))
+            val secretHit = java.util.concurrent.atomic.AtomicBoolean(false)
+            val port = server.localPort
+            val t = Thread {
+                repeat(2) {
+                    val sock = try {
+                        server.accept()
+                    } catch (_: Exception) {
+                        return@Thread
+                    }
+                    sock.use { client ->
+                        val reader = java.io.BufferedReader(java.io.InputStreamReader(client.getInputStream()))
+                        val reqLine = reader.readLine().orEmpty()
+                        while (!reader.readLine().isNullOrEmpty()) Unit
+                        if (reqLine.contains("/secret")) secretHit.set(true)
+                        val out = client.getOutputStream()
+                        out.write(
+                            ("HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:$port/secret.zip\r\n" +
+                                "Content-Length: 0\r\nConnection: close\r\n\r\n").toByteArray()
+                        )
+                        out.flush()
+                    }
+                }
+            }.apply { isDaemon = true; start() }
+            try {
+                val res = OfflineRegionHelper.streamZipFromUrlWithImporter(
+                    tempDir,
+                    "http://127.0.0.1:$port/start.zip"
+                ) { true }
+                assertNull("Unsafe redirect target must be rejected", res)
+                assertEquals("Redirect target must never be requested", false, secretHit.get())
+            } finally {
+                server.close()
+                t.join(1000)
+            }
+
+            // 4. Catalog sync cooldown (15 min after success, 60 s after failure)
+            assertTrue(OfflineRegionHelper.shouldStartRemoteCatalogSync(0L, false, 100L))
+            assertEquals(false, OfflineRegionHelper.shouldStartRemoteCatalogSync(1000L, true, 1000L + 60_000L))
+            assertTrue(OfflineRegionHelper.shouldStartRemoteCatalogSync(1000L, true, 1000L + OfflineRegionHelper.CATALOG_SYNC_COOLDOWN_MS))
+            assertEquals(false, OfflineRegionHelper.shouldStartRemoteCatalogSync(1000L, false, 1000L + 10_000L))
+            assertTrue(OfflineRegionHelper.shouldStartRemoteCatalogSync(1000L, false, 1000L + OfflineRegionHelper.CATALOG_SYNC_RETRY_COOLDOWN_MS))
+            assertTrue(OfflineRegionHelper.shouldStartRemoteCatalogSync(1000L, true, 1001L, force = true))
+
+            // 5. Trail viewport dispatch guard skips tiny GPS ticks, dispatches on >300m move / cell change / force
+            assertEquals(false, OfflineRegionHelper.shouldSkipTrailViewportDispatch("c1|false", 49.0, 16.0, null, Double.NaN, Double.NaN))
+            assertTrue(OfflineRegionHelper.shouldSkipTrailViewportDispatch("c1|false", 49.0002, 16.0002, "c1|false", 49.0, 16.0))
+            assertEquals(false, OfflineRegionHelper.shouldSkipTrailViewportDispatch("c1|false", 49.004, 16.0, "c1|false", 49.0, 16.0))
+            assertEquals(false, OfflineRegionHelper.shouldSkipTrailViewportDispatch("c2|false", 49.0, 16.0, "c1|false", 49.0, 16.0))
+            assertEquals(false, OfflineRegionHelper.shouldSkipTrailViewportDispatch("c1|true", 49.0, 16.0, "c1|false", 49.0, 16.0))
+            assertEquals(false, OfflineRegionHelper.shouldSkipTrailViewportDispatch("c1|false", 49.0, 16.0, "c1|false", 49.0, 16.0, force = true))
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
 }

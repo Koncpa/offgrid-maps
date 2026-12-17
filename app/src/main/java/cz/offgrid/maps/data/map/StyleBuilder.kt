@@ -1,5 +1,6 @@
 package cz.offgrid.maps.data.map
 
+import cz.offgrid.maps.domain.model.UnitSystem
 import java.io.File
 
 /**
@@ -17,12 +18,55 @@ import java.io.File
  */
 object StyleBuilder {
 
-    fun createAmoledOutdoorStyle(mbtilesFile: File?): String {
+    internal const val LAYER_CONTOUR_LABELS = "contour_labels"
+    internal const val LAYER_CUSTOM_CONTOUR_LABELS = "custom_contour_labels"
+    internal const val LAYER_MOUNTAIN_PEAKS = "mountain_peaks"
+
+    internal fun contourLabelExpressionJson(unitSystem: UnitSystem): String = when (unitSystem) {
+        UnitSystem.METRIC -> """["concat", ["to-string", ["get", "ele"]], " m"]"""
+        // Convert meters to nearest 10 ft for clean watch contour readability (e.g. 500 m -> 1640 ft)
+        UnitSystem.IMPERIAL -> """["concat", ["to-string", ["*", ["round", ["*", ["to-number", ["get", "ele"]], 0.328084]], 10]], " ft"]"""
+    }
+
+    internal fun peakLabelExpressionJson(unitSystem: UnitSystem): String {
+        val eleExpr = when (unitSystem) {
+            UnitSystem.METRIC -> """["concat", "▲ ", ["coalesce", ["get", "name:en"], ["get", "name"]], " (", ["to-string", ["get", "ele"]], " m)"]"""
+            UnitSystem.IMPERIAL -> """["concat", "▲ ", ["coalesce", ["get", "name:en"], ["get", "name"]], " (", ["to-string", ["round", ["*", ["to-number", ["get", "ele"]], 3.28084]]], " ft)"]"""
+        }
+        return """["case", ["has", "ele"], $eleExpr, ["concat", "▲ ", ["coalesce", ["get", "name:en"], ["get", "name"]]]]"""
+    }
+
+    internal fun escapeJsonString(raw: String): String {
+        val sb = StringBuilder(raw.length + 8)
+        for (ch in raw) {
+            when (ch) {
+                '\\' -> sb.append("\\\\")
+                '"' -> sb.append("\\\"")
+                '\n' -> sb.append("\\n")
+                '\r' -> sb.append("\\r")
+                '\t' -> sb.append("\\t")
+                else -> if (ch.code < 0x20) {
+                    sb.append("\\u%04x".format(ch.code))
+                } else {
+                    sb.append(ch)
+                }
+            }
+        }
+        return sb.toString()
+    }
+
+    fun createAmoledOutdoorStyle(
+        mbtilesFile: File?,
+        unitSystem: UnitSystem = UnitSystem.METRIC
+    ): String {
+        val contourLabelExpr = contourLabelExpressionJson(unitSystem)
+        val peakLabelExpr = peakLabelExpressionJson(unitSystem)
         val sourceDefinition = if (mbtilesFile != null && mbtilesFile.exists()) {
+            val escapedTileUrl = escapeJsonString("mbtiles://${mbtilesFile.absolutePath}/{z}/{x}/{y}")
             """
             "offline_source": {
                 "type": "vector",
-                "tiles": ["mbtiles://${mbtilesFile.absolutePath}/{z}/{x}/{y}"],
+                "tiles": ["$escapedTileUrl"],
                 "minzoom": 0,
                 "maxzoom": 14
             }
@@ -142,7 +186,7 @@ object StyleBuilder {
               "layout": {
                 "symbol-placement": "line",
                 "symbol-spacing": 240,
-                "text-field": ["concat", ["to-string", ["get", "ele"]], " m"],
+                "text-field": $contourLabelExpr,
                 "text-font": ["Noto Sans Regular"],
                 "text-size": 8.5
               },
@@ -185,7 +229,7 @@ object StyleBuilder {
               "layout": {
                 "symbol-placement": "line",
                 "symbol-spacing": 240,
-                "text-field": ["concat", ["to-string", ["get", "ele"]], " m"],
+                "text-field": $contourLabelExpr,
                 "text-font": ["Noto Sans Regular"],
                 "text-size": 8.5
               },
@@ -530,11 +574,7 @@ object StyleBuilder {
               "source-layer": "mountain_peak",
               "minzoom": 11,
               "layout": {
-                "text-field": ["case",
-                  ["has", "ele"],
-                  ["concat", "▲ ", ["coalesce", ["get", "name:en"], ["get", "name"]], " (", ["to-string", ["get", "ele"]], " m)"],
-                  ["concat", "▲ ", ["coalesce", ["get", "name:en"], ["get", "name"]]]
-                ],
+                "text-field": $peakLabelExpr,
                 "text-font": ["Noto Sans Regular"],
                 "text-size": 10,
                 "text-anchor": "center"

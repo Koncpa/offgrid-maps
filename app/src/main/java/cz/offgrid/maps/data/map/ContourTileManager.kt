@@ -55,6 +55,11 @@ object ContourTileManager {
     @Volatile
     private var activeViewportJob: Job? = null
 
+    /** Releases in-memory GeoJSON tile strings under OS memory pressure (disk cache remains intact). */
+    fun clearMemoryCache() {
+        memoryTileCache.clear()
+    }
+
     private val _customContoursGeoJson = MutableStateFlow<String?>(null)
     val customContoursGeoJson: StateFlow<String?> = _customContoursGeoJson.asStateFlow()
 
@@ -311,14 +316,31 @@ object ContourTileManager {
         }
     }
 
-    private fun fetchAndGenerateTileContours(z: Int, tx: Int, ty: Int): String {
-        val url = URL("https://s3.amazonaws.com/elevation-tiles-prod/terrarium/$z/$tx/$ty.png")
-        val conn = (url.openConnection() as HttpURLConnection).apply {
-            connectTimeout = 6000
-            readTimeout = 6000
+    internal const val MAX_TERRARIUM_PNG_BYTES = 2 * 1024 * 1024
+
+    internal fun readBoundedBytes(input: InputStream, maxBytes: Int = MAX_TERRARIUM_PNG_BYTES): ByteArray? {
+        val out = java.io.ByteArrayOutputStream()
+        val buf = ByteArray(16 * 1024)
+        var total = 0
+        while (true) {
+            val n = input.read(buf)
+            if (n < 0) break
+            total += n
+            if (total > maxBytes) return null
+            if (n > 0) out.write(buf, 0, n)
         }
+        return out.toByteArray()
+    }
+
+    private fun fetchAndGenerateTileContours(z: Int, tx: Int, ty: Int): String {
+        val conn = OfflineRegionHelper.openConnectionWithSafeRedirects(
+            initialUrl = "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/$z/$tx/$ty.png",
+            connectTimeoutMs = 6000,
+            readTimeoutMs = 6000
+        ) ?: return ""
         val bytes = try {
-            conn.inputStream.use { it.readBytes() }
+            if (conn.responseCode !in 200..299) return ""
+            conn.inputStream.use { readBoundedBytes(it, MAX_TERRARIUM_PNG_BYTES) } ?: return ""
         } finally {
             conn.disconnect()
         }
@@ -343,7 +365,8 @@ object ContourTileManager {
 
     /**
      * Generates GeoJSON `MultiLineString` contour features (`10 m` minor, `50 m` major)
-     * from a decoded elevation grid using Marching Squares.
+     * from a decoded elevation grid using Marching Squares across `10 m..8900 m` MSL
+     * (supporting coastal cliffs as well as high Alps, Rockies, Andes, and Himalayas).
      */
     internal fun generateContoursFromElevationGrid(
         z: Int,
@@ -363,8 +386,9 @@ object ContourTileManager {
         }
 
         val step = 4
-        val startLevel = ((minEle.toInt() / 10) * 10).coerceAtLeast(100)
-        val endLevel = ((maxEle.toInt() / 10) * 10).coerceAtMost(2600)
+        val startLevel = (floor(minEle / 10f).toInt() * 10).coerceAtLeast(10)
+        val endLevel = (ceil(maxEle / 10f).toInt() * 10).coerceAtMost(8900)
+        if (endLevel < startLevel) return ""
 
         val featuresList = mutableListOf<String>()
         for (level in startLevel..endLevel step 10) {

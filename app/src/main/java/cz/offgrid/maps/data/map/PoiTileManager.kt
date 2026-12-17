@@ -100,6 +100,7 @@ object PoiTileManager {
                 var braceDepth = 0
                 var inString = false
                 var escaped = false
+                var featureOverflowed = false
                 val featureBuf = StringBuilder(256)
 
                 while (true) {
@@ -112,6 +113,7 @@ object PoiTileManager {
                             braceDepth = 1
                             inString = false
                             escaped = false
+                            featureOverflowed = false
                             featureBuf.setLength(0)
                             featureBuf.append('{')
                         } else if (isFeatureCollection && ch == ']') {
@@ -120,8 +122,15 @@ object PoiTileManager {
                         continue
                     }
 
-                    if (featureBuf.length < 16_384) {
-                        featureBuf.append(ch)
+                    if (!featureOverflowed) {
+                        if (featureBuf.length < 16_384) {
+                            // Strip raw line breaks so one-feature-per-line tile files stay valid JSON
+                            if (ch != '\n' && ch != '\r') {
+                                featureBuf.append(ch)
+                            }
+                        } else {
+                            featureOverflowed = true
+                        }
                     }
 
                     if (escaped) {
@@ -140,8 +149,11 @@ object PoiTileManager {
                         '}' -> {
                             braceDepth--
                             if (braceDepth == 0) {
-                                indexSinglePoiFeature(featureBuf.toString(), writerPool)
+                                if (!featureOverflowed) {
+                                    indexSinglePoiFeature(featureBuf.toString(), writerPool)
+                                }
                                 featureBuf.setLength(0)
+                                featureOverflowed = false
                             }
                         }
                     }

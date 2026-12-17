@@ -14,11 +14,13 @@ import android.os.BatteryManager
 import android.os.Build
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
 import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import com.google.android.gms.location.*
 import cz.offgrid.maps.MainActivity
 import cz.offgrid.maps.domain.model.TrackPoint
+import java.io.File
 import java.util.concurrent.Executors
 
 /**
@@ -37,6 +39,7 @@ class LocationTrackingService : Service() {
     private var lastNotificationMillis = 0L
     private var lastNotifiedDistanceMeters = 0.0
     private var lastCheckpointPointsCount = 0
+    private var lastCheckpointElapsedMs = 0L
     internal enum class HardwareGpsCadence(val minTimeMs: Long, val minDistanceMeters: Float) {
         INTERACTIVE(1500L, 1.0f),
         BACKGROUND(4000L, 2.0f),
@@ -140,10 +143,18 @@ class LocationTrackingService : Service() {
             enableWatchHardwareGps()
         }
 
-        // Save recovery checkpoint to disk asynchronously every 10 recorded points
+        // Save recovery checkpoint asynchronously: immediately at the first 10 points,
+        // then spaced by MIN_CHECKPOINT_INTERVAL_MS to prevent O(N^2) flash wear on long hikes.
         val currentPoints = TrackingManager.trackPoints.value
-        if (currentPoints.size - lastCheckpointPointsCount >= 10) {
+        if (shouldWriteRecoveryCheckpoint(
+                totalPoints = currentPoints.size,
+                lastCheckpointPoints = lastCheckpointPointsCount,
+                lastCheckpointElapsedMs = lastCheckpointElapsedMs,
+                nowElapsedMs = nowElapsedMs
+            )
+        ) {
             lastCheckpointPointsCount = currentPoints.size
+            lastCheckpointElapsedMs = nowElapsedMs.coerceAtLeast(1L)
             val snapshot = currentPoints.toList()
             val appCtx = applicationContext
             ioExecutor.execute {
@@ -221,6 +232,7 @@ class LocationTrackingService : Service() {
         lastNotificationMillis = System.currentTimeMillis()
         lastNotifiedDistanceMeters = 0.0
         lastCheckpointPointsCount = 0
+        lastCheckpointElapsedMs = 0L
         isScreenInteractive = true
         isStationary = false
         stationaryAnchorLat = Double.NaN
@@ -358,8 +370,8 @@ class LocationTrackingService : Service() {
         unregisterBatteryReceiverSafely()
 
         val recordedPoints = TrackingManager.trackPoints.value.toList()
-        val distKm = TrackingManager.totalDistanceMeters.value / 1000.0
-        val ascentM = TrackingManager.totalAscentMeters.value.toInt()
+        val distMeters = TrackingManager.totalDistanceMeters.value
+        val ascentMeters = TrackingManager.totalAscentMeters.value
         val prefix = if (emergencyLowBattery) "lowbat5pct" else "hike"
         val appCtx = applicationContext
 
@@ -368,21 +380,38 @@ class LocationTrackingService : Service() {
             TrackingManager.setSavedSummary("Saving GPX…")
         }
 
+        val saveWakeLock = try {
+            val pm = appCtx.getSystemService(Context.POWER_SERVICE) as? PowerManager
+            pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "OffGridMaps:GpxSave")?.apply {
+                setReferenceCounted(false)
+                acquire(10_000L)
+            }
+        } catch (_: Exception) {
+            null
+        }
+
         ioExecutor.execute {
             val savedFile = try {
-                GpxExporter.saveTrackToGpx(appCtx, recordedPoints, prefix = prefix)
-            } catch (_: Exception) {
-                null
-            }
-            if (savedFile == null) {
-                GpxExporter.clearRecoveryCheckpoint(appCtx)
+                finishTrackSaveOnDisk(appCtx, recordedPoints, prefix)
+            } finally {
+                try {
+                    if (saveWakeLock?.isHeld == true) {
+                        saveWakeLock.release()
+                    }
+                } catch (_: Exception) {
+                }
             }
             mainHandler.post {
                 isStopping = false
-                if (emergencyLowBattery) {
-                    TrackingManager.setSavedSummary("Battery ≤5%%! GPX saved (%.2f km)".format(distKm))
+                val unitSystem = cz.offgrid.maps.data.map.OfflineRegionHelper.resolveUnitSystem(appCtx)
+                val distLabel = cz.offgrid.maps.domain.model.UnitFormatter.formatTrackDistance(distMeters, unitSystem)
+                val ascentLabel = cz.offgrid.maps.domain.model.UnitFormatter.formatElevation(ascentMeters, unitSystem)
+                if (savedFile != null && emergencyLowBattery) {
+                    TrackingManager.setSavedSummary("Battery ≤5%! GPX saved ($distLabel)")
                 } else if (savedFile != null) {
-                    TrackingManager.setSavedSummary("GPX: %.2f km • ↑%d m".format(distKm, ascentM))
+                    TrackingManager.setSavedSummary("GPX: $distLabel • ↑$ascentLabel")
+                } else if (recordedPoints.isNotEmpty()) {
+                    TrackingManager.setSavedSummary("Save failed – recovery kept")
                 } else {
                     TrackingManager.setSavedSummary("Recording stopped (0 pts)")
                 }
@@ -466,9 +495,10 @@ class LocationTrackingService : Service() {
         lastNotificationMillis = now
         lastNotifiedDistanceMeters = totalDistMeters
 
-        val distanceKm = totalDistMeters / 1000.0
-        val ascentM = TrackingManager.totalAscentMeters.value.toInt()
-        val statusText = "%.2f km • ↑%d m".format(distanceKm, ascentM)
+        val unitSystem = cz.offgrid.maps.data.map.OfflineRegionHelper.resolveUnitSystem(this)
+        val distLabel = cz.offgrid.maps.domain.model.UnitFormatter.formatTrackDistance(totalDistMeters, unitSystem)
+        val ascentLabel = cz.offgrid.maps.domain.model.UnitFormatter.formatElevation(TrackingManager.totalAscentMeters.value, unitSystem)
+        val statusText = "$distLabel • ↑$ascentLabel"
 
         val manager = getSystemService(NotificationManager::class.java)
         manager?.notify(NOTIFICATION_ID, buildNotification(statusText))
@@ -487,6 +517,36 @@ class LocationTrackingService : Service() {
         private const val LOW_BATTERY_THRESHOLD_PCT = 5
         internal const val STATIONARY_RADIUS_METERS = 3.0
         internal const val STATIONARY_DWELL_MS = 45_000L
+        internal const val MIN_CHECKPOINT_INTERVAL_MS = 120_000L
+
+        internal fun shouldWriteRecoveryCheckpoint(
+            totalPoints: Int,
+            lastCheckpointPoints: Int,
+            lastCheckpointElapsedMs: Long,
+            nowElapsedMs: Long
+        ): Boolean {
+            if (totalPoints - lastCheckpointPoints < 10) return false
+            return lastCheckpointElapsedMs == 0L ||
+                (nowElapsedMs - lastCheckpointElapsedMs) >= MIN_CHECKPOINT_INTERVAL_MS
+        }
+
+        internal fun finishTrackSaveOnDisk(
+            context: Context,
+            recordedPoints: List<TrackPoint>,
+            prefix: String,
+            saveFn: (Context, List<TrackPoint>, String) -> File? = GpxExporter::saveTrackToGpx
+        ): File? {
+            if (recordedPoints.isEmpty()) {
+                GpxExporter.clearRecoveryCheckpoint(context)
+                return null
+            }
+            return try {
+                saveFn(context, recordedPoints, prefix)
+            } catch (_: Exception) {
+                // Keep .active_recovery.gpx intact on disk so recoverUnfinishedTrackIfAny can rescue the hike!
+                null
+            }
+        }
 
         internal fun resolveHardwareGpsCadence(
             isScreenInteractive: Boolean,

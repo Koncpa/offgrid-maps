@@ -12,6 +12,7 @@ import cz.offgrid.maps.presentation.theme.OffGridTheme
 import cz.offgrid.maps.presentation.ui.MapScreen
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Main entry point activity for OffGrid Maps on Wear OS.
@@ -40,12 +41,13 @@ class MainActivity : ComponentActivity() {
         if (intent.action == Intent.ACTION_VIEW) {
             val appCtx = applicationContext
             lifecycleScope.launch(Dispatchers.IO) {
-                val importedFile = GpxExporter.importGpxFromUri(appCtx, uri)
-                if (importedFile != null) {
-                    val points = GpxExporter.parseGpxFile(importedFile)
-                    if (points.isNotEmpty()) {
-                        TrackingManager.setPlannedRoute(importedFile.nameWithoutExtension, points)
-                        TrackingManager.setSavedSummary("Loaded: ${importedFile.nameWithoutExtension}")
+                val imported = GpxExporter.importGpxRouteFromUri(appCtx, uri)
+                if (imported != null && imported.points.isNotEmpty()) {
+                    val routeName = imported.file.nameWithoutExtension
+                    withContext(Dispatchers.Main) {
+                        TrackingManager.setPlannedRoute(routeName, imported.points)
+                        TrackingManager.requestCameraFocus(imported.points.first())
+                        TrackingManager.setSavedSummary("Loaded: $routeName")
                     }
                 }
             }

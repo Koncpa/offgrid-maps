@@ -151,4 +151,28 @@ class MapScreenLogicTest {
         assertEquals(longTrack.first(), sampled.first())
         assertEquals(longTrack.last(), sampled.last())
     }
+
+    @Test
+    fun formatCompassCardinal_normalizesNegativeWrappedAndNonFiniteAzimuthsAccurately() {
+        assertEquals("NW", formatCompassCardinal(-25f)) // 335° -> NW (must not truncate toward 0 = N)
+        assertEquals("NW", formatCompassCardinal(-45f)) // 315° -> NW
+        assertEquals("W", formatCompassCardinal(-90f))  // 270° -> W
+        assertEquals("S", formatCompassCardinal(-180f)) // 180° -> S
+        assertEquals("NE", formatCompassCardinal(405f)) // 45°  -> NE
+        assertEquals("N", formatCompassCardinal(Float.NaN))
+        assertEquals("N", formatCompassCardinal(Float.POSITIVE_INFINITY))
+    }
+
+    @Test
+    fun downsampleTrackForDisplay_respectsPlannedRouteDisplayCap() {
+        val cap = cz.offgrid.maps.presentation.ui.map.MAX_RENDERED_PLANNED_ROUTE_POINTS
+        val normalRoute = List(1500) { i -> TrackPoint(46.0 + i * 0.0001, 7.7) }
+        assertSame(normalRoute, downsampleTrackForDisplay(normalRoute, maxPoints = cap))
+
+        val hugeRoute = List(10_000) { i -> TrackPoint(46.0 + i * 0.00005, 7.7 + i * 0.00005) }
+        val decimated = downsampleTrackForDisplay(hugeRoute, maxPoints = cap)
+        assertEquals(cap, decimated.size)
+        assertEquals(hugeRoute.first(), decimated.first())
+        assertEquals(hugeRoute.last(), decimated.last())
+    }
 }

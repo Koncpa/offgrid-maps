@@ -292,5 +292,83 @@ class GpxExporterTest {
         assertEquals(listOf("my_alpine_hike.gpx"), afterUpgrade.map { it.name })
         assertFalse(File(tracksDir, ".sample_seeded_v5").exists())
     }
+
+    @Test
+    fun isSafeImportUri_blocksPrivateAppStorageAndSelfFileProviderWhileAllowingCacheAndExternalContent() {
+        val privateTrack = File(File(context.filesDir, "tracks").apply { mkdirs() }, "secret.gpx").apply {
+            writeText("""<gpx version="1.1"><trk><trkseg><trkpt lat="49.0" lon="16.0"/></trkseg></trk></gpx>""")
+        }
+        val dataDir = context.applicationInfo.dataDir?.let { File(it) } ?: context.filesDir.parentFile!!
+        val sharedPrefsFile = File(File(dataDir, "shared_prefs").apply { mkdirs() }, "prefs.xml").apply {
+            writeText("<map/>")
+        }
+        val dbFile = File(File(dataDir, "databases").apply { mkdirs() }, "mbgl-offline.db").apply {
+            writeText("sqlite")
+        }
+
+        assertFalse("Private filesDir URI must be blocked", GpxExporter.isSafeImportUri(context, Uri.fromFile(privateTrack)))
+        assertNull(GpxExporter.importGpxFromUri(context, Uri.fromFile(privateTrack)))
+        assertFalse("shared_prefs URI must be blocked", GpxExporter.isSafeImportUri(context, Uri.fromFile(sharedPrefsFile)))
+        assertFalse("databases URI must be blocked", GpxExporter.isSafeImportUri(context, Uri.fromFile(dbFile)))
+        assertFalse(
+            "Self FileProvider loopback URI must be blocked",
+            GpxExporter.isSafeImportUri(context, Uri.parse("content://${context.packageName}.fileprovider/gpx_tracks/secret.gpx"))
+        )
+        assertFalse(
+            "Remote HTTP/HTTPS scheme must be blocked in GPX URI importer",
+            GpxExporter.isSafeImportUri(context, Uri.parse("https://evil.example.com/route.gpx"))
+        )
+
+        val externalProviderUri = Uri.parse("content://com.android.externalstorage.documents/document/primary%3ADownload%2Froute.gpx")
+        assertTrue("External storage DocumentProvider URI must be allowed", GpxExporter.isSafeImportUri(context, externalProviderUri))
+    }
+
+    @Test
+    fun saveTrackToGpx_neverOverwritesRapidConsecutiveSaves_andParseFiltersNonFiniteElevation() {
+        val pts1 = listOf(TrackPoint(46.0207, 7.7491, altitudeMeters = 1620.0, timestampMillis = 1_700_000_000_000L))
+        val pts2 = listOf(TrackPoint(46.0300, 7.7600, altitudeMeters = 1850.0, timestampMillis = 1_700_000_010_000L))
+
+        val first = GpxExporter.saveTrackToGpx(context, pts1, prefix = "rapid")
+        val second = GpxExporter.saveTrackToGpx(context, pts2, prefix = "rapid")
+        assertNotNull(first)
+        assertNotNull(second)
+        assertTrue("Two rapid saves in the same second must receive distinct filenames", first!!.name != second!!.name)
+        assertTrue(first.exists() && second.exists())
+
+        // Non-finite <ele> values (NaN / Infinity) must be sanitized to null so they cannot poison ascent math
+        val nonFiniteXml = """
+            <gpx version="1.1"><trk><trkseg>
+              <trkpt lat="46.02" lon="7.75"><ele>NaN</ele></trkpt>
+              <trkpt lat="46.03" lon="7.76"><ele>Infinity</ele></trkpt>
+              <trkpt lat="46.04" lon="7.77"><ele>2150.4</ele></trkpt>
+            </trkseg></trk></gpx>
+        """.trimIndent()
+        val parsed = GpxExporter.parseGpxContent(nonFiniteXml)
+        assertEquals(3, parsed.size)
+        assertNull(parsed[0].altitudeMeters)
+        assertNull(parsed[1].altitudeMeters)
+        assertEquals(2150.4, parsed[2].altitudeMeters!!, 0.01)
+
+        // Corrupt external .gpx files without valid coordinates must NOT be auto-copied into internal tracksDir
+        val extTracksDir = context.getExternalFilesDir("tracks")!!.apply { mkdirs() }
+        val corruptExternal = File(extTracksDir, "corrupt_junk.gpx").apply {
+            writeText("not valid xml at all")
+        }
+        val hiddenExternal = File(extTracksDir, "._macos_appledouble.gpx").apply {
+            writeText("""<gpx version="1.1"><trk><trkseg><trkpt lat="46.02" lon="7.75"/></trkseg></trk></gpx>""")
+        }
+        try {
+            val listed = GpxExporter.listSavedGpxFiles(context)
+            assertFalse("Corrupt external .gpx file must be skipped during sync", listed.any { it.name == "corrupt_junk.gpx" })
+            assertFalse("Hidden dotfile .gpx must be skipped during sync", listed.any { it.name == "._macos_appledouble.gpx" })
+            assertFalse(
+                "Hidden dotfile must not be copied into internal tracksDir",
+                File(File(context.filesDir, "tracks"), "._macos_appledouble.gpx").exists()
+            )
+        } finally {
+            corruptExternal.delete()
+            hiddenExternal.delete()
+        }
+    }
 }
 

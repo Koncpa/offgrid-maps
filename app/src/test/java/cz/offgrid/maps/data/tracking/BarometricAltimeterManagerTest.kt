@@ -33,16 +33,26 @@ class BarometricAltimeterManagerTest {
     }
 
     @Test
-    fun estimateEgm2008GeoidUndulation_matchesCentralEuropeAndReturnsZeroOutsideBounds() {
+    fun estimateEgm2008GeoidUndulation_matchesCentralEuropeAndGlobalEgm2008SphericalHarmonics() {
         val brnoUndulation = BarometricAltimeterManager.estimateEgm2008GeoidUndulationMeters(49.1951, 16.6068)
         assertTrue("Brno geoid undulation should lie around 43-46 m, was $brnoUndulation", brnoUndulation in 43.0..46.0)
 
         val alpsUndulation = BarometricAltimeterManager.estimateEgm2008GeoidUndulationMeters(47.87, 13.83)
         assertTrue("Austrian Alps geoid undulation should lie around 44-48 m, was $alpsUndulation", alpsUndulation in 44.0..48.5)
 
-        // Outside Central Europe bounding box -> must cleanly return 0.0 (no wrong European offset applied in US/NZ)
-        assertEquals(0.0, BarometricAltimeterManager.estimateEgm2008GeoidUndulationMeters(37.7749, -122.4194), 0.001)
-        assertEquals(0.0, BarometricAltimeterManager.estimateEgm2008GeoidUndulationMeters(-41.2865, 174.7762), 0.001)
+        val zermattUndulation = BarometricAltimeterManager.estimateEgm2008GeoidUndulationMeters(46.0207, 7.7491)
+        assertTrue("Zermatt (Swiss Alps) geoid undulation should lie around +47..+55 m, was $zermattUndulation", zermattUndulation in 47.0..55.0)
+
+        val sfUndulation = BarometricAltimeterManager.estimateEgm2008GeoidUndulationMeters(37.7749, -122.4194)
+        assertTrue("San Francisco / California geoid undulation should lie around -36..-25 m, was $sfUndulation", sfUndulation in -36.0..-25.0)
+
+        val nzUndulation = BarometricAltimeterManager.estimateEgm2008GeoidUndulationMeters(-41.2865, 174.7762)
+        assertTrue("Wellington NZ geoid undulation should lie around +6..+24 m, was $nzUndulation", nzUndulation in 6.0..24.0)
+
+        val indianOceanUndulation = BarometricAltimeterManager.estimateEgm2008GeoidUndulationMeters(6.9271, 79.8612)
+        assertTrue("Indian Ocean geoid low should lie around -105..-75 m, was $indianOceanUndulation", indianOceanUndulation in -105.0..-75.0)
+
+        assertEquals(0.0, BarometricAltimeterManager.estimateEgm2008GeoidUndulationMeters(Double.NaN, 16.0), 0.001)
     }
 
     @Test

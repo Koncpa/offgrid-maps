@@ -127,4 +127,34 @@ class ContourTileManagerTest {
         assertEquals("-104.99012", fmt(-104.99012))
         assertEquals("0.00000", fmt(-0.000001))
     }
+
+    @Test
+    fun generateContoursFromElevationGrid_rendersCoastalCliffsAndHighAlpinePeaksAbove2600m() {
+        val w = 16
+        val h = 16
+
+        // 1. Coastal trail grid (5 m .. 85 m): must generate 10 m..80 m contours without tracing 0 m ocean
+        val coastal = FloatArray(w * h) { idx -> 5f + (idx % w) * 5.5f }
+        val coastalJson = ContourTileManager.generateContoursFromElevationGrid(12, 1200, 1500, w, h, coastal)
+        assertTrue("Coastal slope 5..85 m must emit contours", coastalJson.isNotEmpty())
+        assertTrue(coastalJson.contains("\"ele\":20"))
+        assertTrue(coastalJson.contains("\"ele\":50"))
+        assertTrue("0 m ocean contour must not be generated", !coastalJson.contains("\"ele\":0,"))
+
+        // 2. High-alpine grid (3200 m .. 4800 m, e.g., Matterhorn / Mont Blanc / Rockies): must NOT clip at 2600 m!
+        val highAlpine = FloatArray(w * h) { idx -> 3200f + (idx % w) * 110f }
+        val alpineJson = ContourTileManager.generateContoursFromElevationGrid(12, 2135, 1445, w, h, highAlpine)
+        assertTrue("High alpine slope > 2600 m must emit contours", alpineJson.isNotEmpty())
+        assertTrue(alpineJson.contains("\"ele\":3500"))
+        assertTrue(alpineJson.contains("\"ele\":4500"))
+
+        // 3. Bounded stream reader rejects oversized payloads
+        val okBytes = ContourTileManager.readBoundedBytes(java.io.ByteArrayInputStream(ByteArray(128) { 7 }), maxBytes = 256)
+        assertEquals(128, okBytes?.size)
+        val tooBig = ContourTileManager.readBoundedBytes(java.io.ByteArrayInputStream(ByteArray(512) { 7 }), maxBytes = 256)
+        assertEquals(null, tooBig)
+
+        // 4. Clearing in-memory contour cache under memory pressure must be safe
+        ContourTileManager.clearMemoryCache()
+    }
 }

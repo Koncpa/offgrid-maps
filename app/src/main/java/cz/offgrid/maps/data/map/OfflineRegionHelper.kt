@@ -96,6 +96,7 @@ object OfflineRegionHelper {
     private const val KEY_LAST_LAT = "last_viewport_lat"
     private const val KEY_LAST_LON = "last_viewport_lon"
     private const val KEY_OFFLINE_PROMPT_DISMISSED = "offline_prompt_dismissed"
+    private const val KEY_UNIT_PREFERENCE = "unit_preference"
     private const val CACHED_CATALOG_FILE = "cached_github_catalog.json"
     private const val ASSET_DEFAULT_CATALOG_FILE = "default_catalog.json"
     private const val ASSET_JMK_POIS_FILE = "jmk_outdoor_pois.geojson"
@@ -156,6 +157,34 @@ object OfflineRegionHelper {
             .putBoolean(KEY_OFFLINE_PROMPT_DISMISSED, dismissed)
             .apply()
     }
+
+    fun loadUnitPreference(context: Context): cz.offgrid.maps.domain.model.UnitPreference {
+        val raw = context.getSharedPreferences(MAP_PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_UNIT_PREFERENCE, null)
+        return cz.offgrid.maps.domain.model.UnitPreference.fromStorageKey(raw)
+    }
+
+    fun setUnitPreference(context: Context, preference: cz.offgrid.maps.domain.model.UnitPreference) {
+        context.getSharedPreferences(MAP_PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_UNIT_PREFERENCE, preference.storageKey)
+            .apply()
+    }
+
+    internal fun isDeviceMeasurementImperial(): Boolean {
+        return try {
+            val uLocale = android.icu.util.ULocale.getDefault(android.icu.util.ULocale.Category.FORMAT)
+            android.icu.util.LocaleData.getMeasurementSystem(uLocale) == android.icu.util.LocaleData.MeasurementSystem.US
+        } catch (_: Throwable) {
+            cz.offgrid.maps.domain.model.UnitFormatter.isImperialCountry(Locale.getDefault())
+        }
+    }
+
+    fun resolveUnitSystem(
+        context: Context,
+        preference: cz.offgrid.maps.domain.model.UnitPreference = loadUnitPreference(context)
+    ): cz.offgrid.maps.domain.model.UnitSystem =
+        cz.offgrid.maps.domain.model.UnitFormatter.resolveSystem(preference, isDeviceMeasurementImperial())
 
     internal fun shouldPersistLastKnownCenter(
         lastLat: Double,
@@ -281,6 +310,8 @@ object OfflineRegionHelper {
 
     @Volatile
     private var localStyleServerPort: Int = 0
+    @Volatile
+    private var localStyleServerToken: String = ""
 
     private val OFFLINE_DOWNLOAD_STYLE_JSON = """
         {
@@ -314,6 +345,17 @@ object OfflineRegionHelper {
     private const val MAX_LOCAL_HEADER_LINES = 64
     private const val MAX_LOCAL_HEADER_LINE_BYTES = 4096
 
+    internal fun isValidLocalStyleRequestLine(requestLine: String?, expectedPath: String): Boolean {
+        val parts = requestLine?.trim()?.split(' ') ?: return false
+        if (parts.size < 2) return false
+        val method = parts[0]
+        if (method != "GET" && method != "HEAD") return false
+        return java.security.MessageDigest.isEqual(
+            parts[1].toByteArray(StandardCharsets.US_ASCII),
+            expectedPath.toByteArray(StandardCharsets.US_ASCII)
+        )
+    }
+
     internal fun readBoundedHeaderLine(input: InputStream, maxBytes: Int = MAX_LOCAL_HEADER_LINE_BYTES): String? {
         val buf = ByteArrayOutputStream(128)
         var count = 0
@@ -337,20 +379,27 @@ object OfflineRegionHelper {
 
     @Synchronized
     internal fun ensureLocalStyleServerUrl(): String {
-        if (localStyleServerPort > 0) {
-            return "http://127.0.0.1:$localStyleServerPort/style.json"
+        if (localStyleServerPort > 0 && localStyleServerToken.isNotEmpty()) {
+            return "http://127.0.0.1:$localStyleServerPort/$localStyleServerToken/style.json"
         }
+        val tokenBytes = ByteArray(16).also { java.security.SecureRandom().nextBytes(it) }
+        val token = tokenBytes.joinToString("") { "%02x".format(Locale.US, it) }
+        val expectedPath = "/$token/style.json"
         val serverSocket = ServerSocket(0, 5, InetAddress.getByName("127.0.0.1"))
         localStyleServerPort = serverSocket.localPort
+        localStyleServerToken = token
         val bodyBytes = OFFLINE_DOWNLOAD_STYLE_JSON.toByteArray(StandardCharsets.UTF_8)
+        val notFoundBytes = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            .toByteArray(StandardCharsets.US_ASCII)
 
         thread(name = "OffGridLocalStyleServer", isDaemon = true) {
             while (!serverSocket.isClosed) {
                 try {
                     serverSocket.accept().use { client ->
-                        client.soTimeout = 3000
+                        client.soTimeout = 1500
                         val input = client.getInputStream()
-                        var linesRead = 0
+                        val requestLine = readBoundedHeaderLine(input)
+                        var linesRead = 1
                         while (true) {
                             val line = readBoundedHeaderLine(input)
                             if (line == null || line.isEmpty()) break
@@ -358,6 +407,13 @@ object OfflineRegionHelper {
                                 throw IllegalArgumentException("Too many local HTTP header lines")
                             }
                         }
+                        val out = client.getOutputStream()
+                        if (!isValidLocalStyleRequestLine(requestLine, expectedPath)) {
+                            out.write(notFoundBytes)
+                            out.flush()
+                            return@use
+                        }
+                        val isHead = requestLine?.trimStart()?.startsWith("HEAD ") == true
                         val header = buildString {
                             append("HTTP/1.1 200 OK\r\n")
                             append("Content-Type: application/json; charset=utf-8\r\n")
@@ -365,16 +421,17 @@ object OfflineRegionHelper {
                             append("Connection: close\r\n\r\n")
                         }.toByteArray(StandardCharsets.UTF_8)
 
-                        val out = client.getOutputStream()
                         out.write(header)
-                        out.write(bodyBytes)
+                        if (!isHead) {
+                            out.write(bodyBytes)
+                        }
                         out.flush()
                     }
                 } catch (_: Exception) {
                 }
             }
         }
-        return "http://127.0.0.1:$localStyleServerPort/style.json"
+        return "http://127.0.0.1:$localStyleServerPort$expectedPath"
     }
 
     fun setBrowsingMode(browsing: Boolean) {
@@ -461,7 +518,7 @@ object OfflineRegionHelper {
      */
     fun deleteOfflineRegion(context: Context, regionId: Long) {
         _savedRegions.value.firstOrNull { it.id == regionId }?.let { region ->
-            deleteTrailPackage(context, region.displayName)
+            deleteTrailPackage(context, region.displayName, region.rawMetadata)
         }
         val offlineManager = OfflineManager.getInstance(context)
         offlineManager.listOfflineRegions(object : OfflineManager.ListOfflineRegionsCallback {
@@ -605,51 +662,112 @@ object OfflineRegionHelper {
         }
     }
 
+    internal const val CATALOG_SYNC_COOLDOWN_MS = 15L * 60L * 1000L
+    internal const val CATALOG_SYNC_RETRY_COOLDOWN_MS = 60L * 1000L
+    private val catalogSyncLock = Any()
+    private var catalogSyncInFlight = false
+    private var lastCatalogSyncElapsedMs = 0L
+    private var lastCatalogSyncSucceeded = false
+
+    internal fun shouldStartRemoteCatalogSync(
+        lastAttemptElapsedMs: Long,
+        lastAttemptSucceeded: Boolean,
+        nowElapsedMs: Long,
+        force: Boolean = false
+    ): Boolean {
+        if (force || lastAttemptElapsedMs == 0L) return true
+        val cooldown = if (lastAttemptSucceeded) CATALOG_SYNC_COOLDOWN_MS else CATALOG_SYNC_RETRY_COOLDOWN_MS
+        return (nowElapsedMs - lastAttemptElapsedMs) >= cooldown
+    }
+
     /**
-     * Loads the latest `catalog.json` from the private GitHub repository (`BuildConfig.MAPS_GITHUB_REPO`)
-     * listing all countries and regions (or falls back to the local cache / bundled asset when offline).
+     * Loads the local cached/bundled catalog off the UI thread (only when not yet loaded in memory)
+     * and refreshes `catalog.json` from CDN / GitHub at most once per cooldown interval so repeated
+     * menu opens never stall the main thread or wake the watch radio unnecessarily.
      */
-    fun syncCatalogFromGithub(context: Context) {
-        val cacheFile = File(context.filesDir, CACHED_CATALOG_FILE)
-        loadLocalCatalog(context)
+    fun syncCatalogFromGithub(context: Context, force: Boolean = false) {
+        val appCtx = context.applicationContext
+        val nowElapsed = android.os.SystemClock.elapsedRealtime()
+        val needsLocalLoad = !_isGlobalCatalogLoaded.value
+        val shouldFetchRemote: Boolean
+        synchronized(catalogSyncLock) {
+            if (catalogSyncInFlight) return
+            shouldFetchRemote = shouldStartRemoteCatalogSync(
+                lastAttemptElapsedMs = lastCatalogSyncElapsedMs,
+                lastAttemptSucceeded = lastCatalogSyncSucceeded,
+                nowElapsedMs = nowElapsed,
+                force = force
+            )
+            if (!needsLocalLoad && !shouldFetchRemote) return
+            catalogSyncInFlight = true
+            if (shouldFetchRemote) {
+                lastCatalogSyncElapsedMs = nowElapsed.coerceAtLeast(1L)
+                lastCatalogSyncSucceeded = false
+            }
+        }
 
         thread(name = "OffGridCatalogSync", isDaemon = true) {
+            var remoteUpdated = false
             try {
+                if (!_isGlobalCatalogLoaded.value) {
+                    loadLocalCatalog(appCtx)
+                }
+                if (!shouldFetchRemote) return@thread
+
+                val cacheFile = File(appCtx.filesDir, CACHED_CATALOG_FILE)
                 val repo = BuildConfig.MAPS_GITHUB_REPO.ifBlank { "Koncpa/offgrid-maps-data" }
                 val cdnBase = (activeCatalogReleaseBaseUrl ?: BuildConfig.MAPS_CDN_BASE_URL)
                     .trim()
                     .trimEnd('/')
                 val candidates = buildList {
-                    if (cdnBase.isNotBlank()) add("$cdnBase/catalog.json" to false)
+                    if (cdnBase.isNotBlank() && isAllowedCatalogBaseUrl(cdnBase)) {
+                        add("$cdnBase/catalog.json" to false)
+                    }
                     add("https://raw.githubusercontent.com/$repo/main/catalog.json" to true)
                 }
+                val token = BuildConfig.MAPS_GITHUB_TOKEN
                 for ((catalogUrl, sendToken) in candidates) {
-                    val conn = (URL(catalogUrl).openConnection() as HttpURLConnection).apply {
-                        connectTimeout = 5000
-                        readTimeout = 5000
-                        val token = BuildConfig.MAPS_GITHUB_TOKEN
-                        if (sendToken && token.isNotBlank()) {
-                            setRequestProperty("Authorization", "Bearer $token")
-                        }
+                    val headers = if (sendToken && token.isNotBlank()) {
+                        mapOf("Authorization" to "Bearer $token")
+                    } else {
+                        emptyMap()
                     }
-                    var updated = false
+                    val conn = openConnectionWithSafeRedirects(
+                        initialUrl = catalogUrl,
+                        connectTimeoutMs = 5000,
+                        readTimeoutMs = 5000,
+                        headers = headers
+                    ) ?: continue
                     try {
                         if (conn.responseCode in 200..299) {
-                            val jsonText = conn.inputStream.bufferedReader().use { it.readText() }
-                            val parsed = parseCatalogJson(jsonText)
-                            if (!parsed.isNullOrEmpty()) {
-                                cacheFile.writeText(jsonText)
+                            val jsonText = conn.inputStream.use { readBoundedUtf8Text(it, MAX_CATALOG_JSON_BYTES) }
+                            val parsed = if (jsonText != null) parseCatalogJson(jsonText) else null
+                            if (jsonText != null && !parsed.isNullOrEmpty()) {
+                                val tmpFile = File(appCtx.filesDir, ".$CACHED_CATALOG_FILE.tmp")
+                                tmpFile.writeText(jsonText)
+                                if (!tmpFile.renameTo(cacheFile)) {
+                                    cacheFile.writeText(jsonText)
+                                    tmpFile.delete()
+                                }
                                 _catalogRegions.value = parsed
                                 _isGlobalCatalogLoaded.value = true
-                                updated = true
+                                remoteUpdated = true
                             }
                         }
                     } finally {
                         conn.disconnect()
                     }
-                    if (updated) break
+                    if (remoteUpdated) break
                 }
             } catch (_: Exception) {
+            } finally {
+                synchronized(catalogSyncLock) {
+                    if (shouldFetchRemote) {
+                        lastCatalogSyncElapsedMs = android.os.SystemClock.elapsedRealtime().coerceAtLeast(1L)
+                        lastCatalogSyncSucceeded = remoteUpdated
+                    }
+                    catalogSyncInFlight = false
+                }
             }
         }
     }
@@ -664,8 +782,55 @@ object OfflineRegionHelper {
         override fun close() {}
     }
 
+    /** Hard cap (5 MB) on remote catalog/release JSON payloads to prevent OOM from rogue endpoints. */
+    internal const val MAX_CATALOG_JSON_BYTES = 5L * 1024L * 1024L
+
+    /** Hard cap (64 KB) on region_meta.json entries inside ZIP/raw packages. */
+    internal const val MAX_REGION_META_BYTES = 64L * 1024L
+
     /** Hard cap (64 MB) on decompressed feature arrays to defend against GZIP decompression bombs. */
     internal const val MAX_DECOMPRESSED_FEATURE_BYTES = 64L * 1024L * 1024L
+
+    internal fun readBoundedUtf8Text(input: InputStream, maxBytes: Long): String? {
+        val baos = ByteArrayOutputStream()
+        val buf = ByteArray(16 * 1024)
+        var total = 0L
+        while (true) {
+            val n = input.read(buf)
+            if (n < 0) break
+            total += n
+            if (total > maxBytes) return null
+            if (n > 0) baos.write(buf, 0, n)
+        }
+        return baos.toString(StandardCharsets.UTF_8.name())
+    }
+
+    internal fun writeBoundedStreamToFile(
+        input: InputStream,
+        targetFile: File,
+        maxBytes: Long = MAX_REGION_META_BYTES
+    ): Boolean {
+        val buf = ByteArray(8 * 1024)
+        var total = 0L
+        var exceeded = false
+        targetFile.outputStream().use { out ->
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                total += n
+                if (total > maxBytes) {
+                    exceeded = true
+                    break
+                }
+                if (n > 0) out.write(buf, 0, n)
+            }
+        }
+        if (exceeded) {
+            targetFile.delete()
+            return false
+        }
+        return true
+    }
 
     /**
      * Streams a `.geojson.gz` FeatureCollection directly to [targetFile] extracting only the inner
@@ -824,44 +989,186 @@ object OfflineRegionHelper {
         return -1
     }
 
+    internal const val MAX_PACKAGE_ZIP_BYTES = 128L * 1024L * 1024L
+    internal const val MAX_PACKAGE_ZIP_ENTRIES = 16
+    private const val MAX_HTTP_REDIRECTS = 3
+
+    private class CountingBoundedInputStream(
+        input: InputStream,
+        private val maxBytes: Long
+    ) : FilterInputStream(input) {
+        private var bytesRead = 0L
+
+        override fun read(): Int {
+            val b = super.read()
+            if (b >= 0 && ++bytesRead > maxBytes) {
+                throw IllegalStateException("ZIP stream exceeded $maxBytes bytes")
+            }
+            return b
+        }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            val n = super.read(b, off, len)
+            if (n > 0) {
+                bytesRead += n
+                if (bytesRead > maxBytes) {
+                    throw IllegalStateException("ZIP stream exceeded $maxBytes bytes")
+                }
+            }
+            return n
+        }
+    }
+
     internal fun extractPackageZip(
         zipStream: InputStream,
         pkgDir: File,
+        maxCompressedBytes: Long = MAX_PACKAGE_ZIP_BYTES,
+        maxEntries: Int = MAX_PACKAGE_ZIP_ENTRIES,
         importContours: (InputStream) -> Boolean
     ): ZipExtractResult {
         var trailsOk = false
         var poisOk = false
         var contoursOk = false
-        ZipInputStream(zipStream).use { zis ->
-            var entry = zis.nextEntry
-            while (entry != null) {
-                when (entry.name) {
-                    "region_meta.json" -> {
-                        File(pkgDir, "region_meta.json").outputStream().use { out ->
-                            NonClosingInputStream(zis).copyTo(out)
+        var entryCount = 0
+        val seenEntries = HashSet<String>(8)
+        return try {
+            ZipInputStream(CountingBoundedInputStream(zipStream, maxCompressedBytes)).use { zis ->
+                var entry = zis.nextEntry
+                while (entry != null) {
+                    if (++entryCount > maxEntries) {
+                        throw IllegalStateException("ZIP archive exceeded $maxEntries entries")
+                    }
+                    if (!entry.isDirectory && seenEntries.add(entry.name)) {
+                        when (entry.name) {
+                            "region_meta.json" -> {
+                                writeBoundedStreamToFile(
+                                    NonClosingInputStream(zis),
+                                    File(pkgDir, "region_meta.json"),
+                                    MAX_REGION_META_BYTES
+                                )
+                            }
+                            "kct_trails.geojson.gz" -> {
+                                trailsOk = streamFeatureArrayFromGzip(zis, File(pkgDir, TRAILS_FRAGMENT_FILE))
+                            }
+                            "outdoor_pois.geojson.gz" -> {
+                                poisOk = streamFeatureArrayFromGzip(zis, File(pkgDir, POIS_FRAGMENT_FILE))
+                            }
+                            "contours_z12.tiles.gz" -> {
+                                contoursOk = NonClosingInputStream(zis).use { importContours(it) }
+                            }
                         }
                     }
-                    "kct_trails.geojson.gz" -> {
-                        trailsOk = streamFeatureArrayFromGzip(zis, File(pkgDir, TRAILS_FRAGMENT_FILE))
-                    }
-                    "outdoor_pois.geojson.gz" -> {
-                        poisOk = streamFeatureArrayFromGzip(zis, File(pkgDir, POIS_FRAGMENT_FILE))
-                    }
-                    "contours_z12.tiles.gz" -> {
-                        contoursOk = NonClosingInputStream(zis).use { importContours(it) }
-                    }
+                    zis.closeEntry()
+                    entry = zis.nextEntry
                 }
-                zis.closeEntry()
-                entry = zis.nextEntry
             }
+            ZipExtractResult(trailsOk, poisOk, contoursOk)
+        } catch (_: IllegalStateException) {
+            ZipExtractResult(trailsOk = false, poisOk = false, contoursOk = false)
         }
-        return ZipExtractResult(trailsOk, poisOk, contoursOk)
     }
 
     private val PRESET_ID_REGEX = Regex("^[a-z0-9_-]{1,64}$")
     private val SAFE_URL_SEGMENT_REGEX = Regex("^[A-Za-z0-9._-]{1,128}$")
+    private val SAFE_PACKAGE_PATH_REGEX = Regex("^[A-Za-z0-9/_-]{1,128}$")
 
     internal fun isValidPresetId(id: String): Boolean = PRESET_ID_REGEX.matches(id)
+
+    internal fun isValidPackagePath(path: String): Boolean {
+        if (!SAFE_PACKAGE_PATH_REGEX.matches(path)) return false
+        if (path.startsWith("/") || path.endsWith("/")) return false
+        if (path.contains("..") || path.contains("//")) return false
+        return true
+    }
+
+    internal fun isSafeHttpsRedirectUrl(rawUrl: String?): Boolean {
+        val trimmed = rawUrl?.trim().orEmpty()
+        if (trimmed.isEmpty()) return false
+        return try {
+            val parsed = URL(trimmed)
+            if (!parsed.protocol.equals("https", ignoreCase = true)) return false
+            if (!parsed.userInfo.isNullOrEmpty()) return false
+            val host = parsed.host.lowercase(Locale.US)
+            if (host.isBlank()) return false
+            if (host == "localhost" || host.endsWith(".local") || host.startsWith("[")) return false
+            if (host.startsWith("127.") || host.startsWith("10.") ||
+                host.startsWith("192.168.") || host.startsWith("169.254.") ||
+                host == "0.0.0.0"
+            ) {
+                return false
+            }
+            if (host.startsWith("172.")) {
+                val secondOctet = host.substringAfter("172.").substringBefore(".").toIntOrNull()
+                if (secondOctet != null && secondOctet in 16..31) return false
+            }
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun effectivePort(url: URL): Int = if (url.port != -1) url.port else url.defaultPort
+
+    /**
+     * Opens an [HttpURLConnection] while manually enforcing HTTPS-only, non-private redirects
+     * (up to [maxRedirects] hops) and stripping `Authorization` headers on cross-origin redirects.
+     */
+    internal fun openConnectionWithSafeRedirects(
+        initialUrl: String,
+        connectTimeoutMs: Int,
+        readTimeoutMs: Int,
+        headers: Map<String, String> = emptyMap(),
+        maxRedirects: Int = MAX_HTTP_REDIRECTS
+    ): HttpURLConnection? {
+        var currentUrl = try {
+            URL(initialUrl)
+        } catch (_: Exception) {
+            return null
+        }
+        val originProtocol = currentUrl.protocol.lowercase(Locale.US)
+        val originHost = currentUrl.host.lowercase(Locale.US)
+        val originPort = effectivePort(currentUrl)
+
+        for (hop in 0..maxRedirects) {
+            var conn: HttpURLConnection? = null
+            try {
+                val isSameOrigin = currentUrl.protocol.lowercase(Locale.US) == originProtocol &&
+                    currentUrl.host.lowercase(Locale.US) == originHost &&
+                    effectivePort(currentUrl) == originPort
+                conn = (currentUrl.openConnection() as HttpURLConnection).apply {
+                    connectTimeout = connectTimeoutMs
+                    readTimeout = readTimeoutMs
+                    instanceFollowRedirects = false
+                    for ((k, v) in headers) {
+                        if (k.equals("Authorization", ignoreCase = true) && !isSameOrigin) continue
+                        setRequestProperty(k, v)
+                    }
+                }
+                val code = conn.responseCode
+                if (code in 300..399) {
+                    val location = conn.getHeaderField("Location")?.trim()
+                    conn.disconnect()
+                    conn = null
+                    if (hop == maxRedirects || location.isNullOrEmpty()) return null
+                    val resolved = URL(currentUrl, location).toString()
+                    if (!isSafeHttpsRedirectUrl(resolved)) return null
+                    currentUrl = URL(resolved)
+                } else {
+                    return conn
+                }
+            } catch (_: Exception) {
+                conn?.disconnect()
+                return null
+            }
+        }
+        return null
+    }
+
+    internal fun extractPresetIdFromMetadata(rawMetadata: String): String? {
+        if (!rawMetadata.startsWith("Preset_")) return null
+        val candidate = rawMetadata.removePrefix("Preset_").substringBefore("|")
+        return candidate.takeIf { isValidPresetId(it) }
+    }
 
     internal fun resolveSafePackageDir(baseDir: File, presetId: String): File? {
         if (!isValidPresetId(presetId)) return null
@@ -930,6 +1237,13 @@ object OfflineRegionHelper {
                     val reg = regions.getJSONObject(j)
                     val id = reg.getString("id")
                     if (!isValidPresetId(id)) continue
+                    val defaultPkgPath = "maps/${countryCode.lowercase(Locale.US)}/$id"
+                    val rawPkgPath = reg.optString("packagePath", defaultPkgPath)
+                    val safePkgPath = when {
+                        isValidPackagePath(rawPkgPath) -> rawPkgPath
+                        isValidPackagePath(defaultPkgPath) -> defaultPkgPath
+                        else -> "maps/region/$id"
+                    }
                     val regionReleaseBase = reg.optString("releaseBaseUrl", "")
                         .trim()
                         .trimEnd('/')
@@ -946,7 +1260,7 @@ object OfflineRegionHelper {
                             lonSpanDeg = reg.optDouble("lonSpanDeg", 0.75),
                             countryCode = countryCode,
                             countryName = countryName,
-                            packagePath = reg.optString("packagePath", "maps/${countryCode.lowercase(Locale.US)}/$id"),
+                            packagePath = safePkgPath,
                             continent = continent,
                             releaseTag = reg.optString("releaseTag", "").takeIf { it.isNotBlank() },
                             assetName = reg.optString("assetName", "").takeIf { it.isNotBlank() },
@@ -1048,7 +1362,7 @@ object OfflineRegionHelper {
                     contoursImported = zipResult.contoursOk
                 } else {
                     downloadPackageFile(preset, "region_meta.json") { input ->
-                        File(pkgDir, "region_meta.json").outputStream().use { input.copyTo(it) }
+                        writeBoundedStreamToFile(input, File(pkgDir, "region_meta.json"), MAX_REGION_META_BYTES)
                     }
                     trailsOk = downloadPackageFile(preset, "kct_trails.geojson.gz") { input ->
                         streamFeatureArrayFromGzip(input, File(pkgDir, TRAILS_FRAGMENT_FILE))
@@ -1081,8 +1395,8 @@ object OfflineRegionHelper {
                     PoiTileManager.invalidateIndex(pkgDir)
                     PoiTileManager.ensurePackageIndexed(pkgDir)
                 }
-                trailExecutor.execute { invalidateTrailPackages() }
-                updateTrailsForViewport(appContext, lastViewportLat, lastViewportLon)
+                invalidateTrailPackages()
+                updateTrailsForViewport(appContext, lastViewportLat, lastViewportLon, force = true)
             } finally {
                 finishDownloadPart(appContext, packageDone = true)
             }
@@ -1096,7 +1410,8 @@ object OfflineRegionHelper {
                 centerLon = preset.centerLon,
                 halfLatSpan = preset.latSpanDeg / 2.0,
                 halfLonSpan = preset.lonSpanDeg / 2.0,
-                explicitTitle = preset.title
+                explicitTitle = preset.title,
+                presetId = preset.id
             )
         }
         if (Looper.myLooper() == Looper.getMainLooper()) {
@@ -1107,29 +1422,31 @@ object OfflineRegionHelper {
     }
 
     private fun resolveReleaseAssetUrl(repo: String, releaseTag: String, assetName: String): String? {
+        if (!SAFE_URL_SEGMENT_REGEX.matches(releaseTag) || releaseTag.contains("..")) return null
         val cached = releaseAssetUrlCache[releaseTag]?.get(assetName)
         if (cached != null) return cached
 
         val token = BuildConfig.MAPS_GITHUB_TOKEN
-        val url = URL("https://api.github.com/repos/$repo/releases/tags/$releaseTag")
-        val conn = (url.openConnection() as HttpURLConnection).apply {
-            connectTimeout = 10000
-            readTimeout = 15000
-            setRequestProperty("Accept", "application/vnd.github+json")
-            if (token.isNotBlank()) {
-                setRequestProperty("Authorization", "Bearer $token")
-            }
+        val headers = buildMap {
+            put("Accept", "application/vnd.github+json")
+            if (token.isNotBlank()) put("Authorization", "Bearer $token")
         }
+        val conn = openConnectionWithSafeRedirects(
+            initialUrl = "https://api.github.com/repos/$repo/releases/tags/$releaseTag",
+            connectTimeoutMs = 10000,
+            readTimeoutMs = 15000,
+            headers = headers
+        ) ?: return null
         return try {
             if (conn.responseCode !in 200..299) return null
-            val body = conn.inputStream.bufferedReader().use { it.readText() }
+            val body = conn.inputStream.use { readBoundedUtf8Text(it, MAX_CATALOG_JSON_BYTES) } ?: return null
             val assets = JSONObject(body).optJSONArray("assets") ?: return null
             val map = HashMap<String, String>(assets.length())
             for (i in 0 until assets.length()) {
                 val obj = assets.getJSONObject(i)
                 val name = obj.optString("name", "")
                 val apiUrl = obj.optString("url", "")
-                if (name.isNotBlank() && apiUrl.isNotBlank()) {
+                if (name.isNotBlank() && isSafeHttpsRedirectUrl(apiUrl)) {
                     map[name] = apiUrl
                 }
             }
@@ -1155,21 +1472,20 @@ object OfflineRegionHelper {
         downloadUrl: String,
         contourImporter: (InputStream) -> Boolean
     ): ZipExtractResult? {
+        val conn = openConnectionWithSafeRedirects(
+            initialUrl = downloadUrl,
+            connectTimeoutMs = 10000,
+            readTimeoutMs = 60000
+        ) ?: return null
         return try {
-            val conn = (URL(downloadUrl).openConnection() as HttpURLConnection).apply {
-                connectTimeout = 10000
-                readTimeout = 60000
-            }
-            try {
-                if (conn.responseCode !in 200..299) return null
-                conn.inputStream.use { input ->
-                    extractPackageZip(input, pkgDir, contourImporter)
-                }
-            } finally {
-                conn.disconnect()
+            if (conn.responseCode !in 200..299) return null
+            conn.inputStream.use { input ->
+                extractPackageZip(input, pkgDir, importContours = contourImporter)
             }
         } catch (_: Exception) {
             null
+        } finally {
+            conn.disconnect()
         }
     }
 
@@ -1185,6 +1501,8 @@ object OfflineRegionHelper {
 
         val releaseTag = preset.releaseTag ?: return null
         val assetName = preset.assetName ?: "${preset.id}.zip"
+        if (!SAFE_URL_SEGMENT_REGEX.matches(releaseTag) || releaseTag.contains("..")) return null
+        if (!SAFE_URL_SEGMENT_REGEX.matches(assetName) || assetName.contains("..")) return null
         val repo = BuildConfig.MAPS_GITHUB_REPO.ifBlank { "Koncpa/offgrid-maps-data" }
         val token = BuildConfig.MAPS_GITHUB_TOKEN
 
@@ -1194,39 +1512,26 @@ object OfflineRegionHelper {
         }
 
         val apiUrl = resolveReleaseAssetUrl(repo, releaseTag, assetName) ?: return null
+        val streamConn = openConnectionWithSafeRedirects(
+            initialUrl = apiUrl,
+            connectTimeoutMs = 10000,
+            readTimeoutMs = 60000,
+            headers = mapOf(
+                "Accept" to "application/octet-stream",
+                "Authorization" to "Bearer $token"
+            )
+        ) ?: return null
         return try {
-            // Request with instanceFollowRedirects=false so Authorization header is NOT sent to S3 redirect
-            val ghConn = (URL(apiUrl).openConnection() as HttpURLConnection).apply {
-                connectTimeout = 10000
-                readTimeout = 30000
-                instanceFollowRedirects = false
-                setRequestProperty("Accept", "application/octet-stream")
-                setRequestProperty("Authorization", "Bearer $token")
-            }
-            val code = ghConn.responseCode
-            val streamConn: HttpURLConnection = if (code in 300..399) {
-                val redirectUrl = ghConn.getHeaderField("Location")
-                ghConn.disconnect()
-                if (redirectUrl.isNullOrBlank()) return null
-                (URL(redirectUrl).openConnection() as HttpURLConnection).apply {
-                    connectTimeout = 10000
-                    readTimeout = 60000
+            if (streamConn.responseCode !in 200..299) return null
+            streamConn.inputStream.use { input ->
+                extractPackageZip(input, pkgDir) { contourStream ->
+                    ContourTileManager.importTilePackage(context, contourStream) > 0
                 }
-            } else {
-                ghConn
-            }
-            try {
-                if (streamConn.responseCode !in 200..299) return null
-                streamConn.inputStream.use { input ->
-                    extractPackageZip(input, pkgDir) { contourStream ->
-                        ContourTileManager.importTilePackage(context, contourStream) > 0
-                    }
-                }
-            } finally {
-                streamConn.disconnect()
             }
         } catch (_: Exception) {
             null
+        } finally {
+            streamConn.disconnect()
         }
     }
 
@@ -1239,26 +1544,24 @@ object OfflineRegionHelper {
         fileName: String,
         consume: (InputStream) -> Unit
     ): Boolean {
+        if (!isValidPackagePath(preset.packagePath)) return false
+        val repo = BuildConfig.MAPS_GITHUB_REPO.ifBlank { "Koncpa/offgrid-maps-data" }
+        val token = BuildConfig.MAPS_GITHUB_TOKEN
+        val headers = if (token.isNotBlank()) mapOf("Authorization" to "Bearer $token") else emptyMap()
+        val conn = openConnectionWithSafeRedirects(
+            initialUrl = "https://raw.githubusercontent.com/$repo/main/${preset.packagePath}/$fileName",
+            connectTimeoutMs = 10000,
+            readTimeoutMs = 30000,
+            headers = headers
+        ) ?: return false
         return try {
-            val repo = BuildConfig.MAPS_GITHUB_REPO.ifBlank { "Koncpa/offgrid-maps-data" }
-            val url = URL("https://raw.githubusercontent.com/$repo/main/${preset.packagePath}/$fileName")
-            val conn = (url.openConnection() as HttpURLConnection).apply {
-                connectTimeout = 10000
-                readTimeout = 30000
-                val token = BuildConfig.MAPS_GITHUB_TOKEN
-                if (token.isNotBlank()) {
-                    setRequestProperty("Authorization", "Bearer $token")
-                }
-            }
-            try {
-                if (conn.responseCode !in 200..299) return false
-                conn.inputStream.use(consume)
-                true
-            } finally {
-                conn.disconnect()
-            }
+            if (conn.responseCode !in 200..299) return false
+            conn.inputStream.use(consume)
+            true
         } catch (_: Exception) {
             false
+        } finally {
+            conn.disconnect()
         }
     }
 
@@ -1282,12 +1585,37 @@ object OfflineRegionHelper {
     private var trailPackages: List<TrailPackage>? = null
     @Volatile
     private var activeTrailKey: String? = null
+    @Volatile
+    private var lastDispatchedTrailCellKey: String? = null
+    @Volatile
+    private var lastDispatchedTrailLat: Double = Double.NaN
+    @Volatile
+    private var lastDispatchedTrailLon: Double = Double.NaN
     private val viewportRequestSeq = AtomicLong(0L)
 
     internal fun invalidateTrailPackages() {
         trailPackages = null
         activeTrailKey = null
         activePoiKey = null
+        lastDispatchedTrailCellKey = null
+        lastDispatchedTrailLat = Double.NaN
+        lastDispatchedTrailLon = Double.NaN
+    }
+
+    internal fun shouldSkipTrailViewportDispatch(
+        cellKey: String,
+        lat: Double,
+        lon: Double,
+        lastCellKey: String?,
+        lastLat: Double,
+        lastLon: Double,
+        force: Boolean = false
+    ): Boolean {
+        if (force || lastCellKey == null || lastCellKey != cellKey || lastLat.isNaN() || lastLon.isNaN()) {
+            return false
+        }
+        // ~330 m lat / ~300 m lon threshold inside the same 16x15 km tile cell avoids waking trailExecutor on 1.5 s GPS ticks
+        return kotlin.math.abs(lat - lastLat) < 0.003 && kotlin.math.abs(lon - lastLon) < 0.004
     }
 
     private fun loadTrailPackages(context: Context): List<TrailPackage> {
@@ -1311,9 +1639,26 @@ object OfflineRegionHelper {
      * Both trails and POIs are spatially sliced to the local 3x3 grid around the viewport so having
      * many or huge alpine regions on the watch does not spike native MapLibre heap.
      */
-    fun updateTrailsForViewport(context: Context, lat: Double, lon: Double) {
+    fun updateTrailsForViewport(context: Context, lat: Double, lon: Double, force: Boolean = false) {
         lastViewportLat = lat
         lastViewportLon = lon
+        val inJmk = lat in 48.70..49.50 && lon in 15.90..17.00
+        val cellKey = "${TrailTileManager.viewportTileKey(lat, lon)}|$inJmk"
+        if (shouldSkipTrailViewportDispatch(
+                cellKey = cellKey,
+                lat = lat,
+                lon = lon,
+                lastCellKey = lastDispatchedTrailCellKey,
+                lastLat = lastDispatchedTrailLat,
+                lastLon = lastDispatchedTrailLon,
+                force = force
+            )
+        ) {
+            return
+        }
+        lastDispatchedTrailCellKey = cellKey
+        lastDispatchedTrailLat = lat
+        lastDispatchedTrailLon = lon
         val seq = viewportRequestSeq.incrementAndGet()
         val appCtx = context.applicationContext
         trailExecutor.execute {
@@ -1398,11 +1743,44 @@ object OfflineRegionHelper {
         return list
     }
 
-    /** Removes the downloaded trail package that belongs to a deleted offline region. */
-    internal fun deleteTrailPackage(context: Context, regionTitle: String) {
+    internal fun resolvePackageDirsForDeletion(
+        packagesBaseDir: File,
+        regionTitle: String,
+        rawMetadata: String = "",
+        catalogRegions: List<OfflinePresetRegion> = _catalogRegions.value,
+        loadedPackageTitles: List<Pair<File, String>> = emptyList()
+    ): Set<File> {
+        val dirs = LinkedHashSet<File>()
+        extractPresetIdFromMetadata(rawMetadata)?.let { presetId ->
+            resolveSafePackageDir(packagesBaseDir, presetId)?.takeIf { it.exists() }?.let { dirs.add(it) }
+        }
+        for (preset in catalogRegions) {
+            if (preset.title == regionTitle) {
+                resolveSafePackageDir(packagesBaseDir, preset.id)?.takeIf { it.exists() }?.let { dirs.add(it) }
+            }
+        }
+        for ((dir, title) in loadedPackageTitles) {
+            if (title == regionTitle && dir.exists()) {
+                dirs.add(dir)
+            }
+        }
+        return dirs
+    }
+
+    /** Removes the downloaded trail and POI package directory that belongs to a deleted offline region. */
+    internal fun deleteTrailPackage(context: Context, regionTitle: String, rawMetadata: String = "") {
         val appCtx = context.applicationContext
         trailExecutor.execute {
-            loadTrailPackages(appCtx).filter { it.title == regionTitle }.forEach { it.dir.deleteRecursively() }
+            val packagesBaseDir = File(appCtx.filesDir, PACKAGES_DIR)
+            val loadedPairs = loadTrailPackages(appCtx).map { it.dir to it.title }
+            val targets = resolvePackageDirsForDeletion(
+                packagesBaseDir = packagesBaseDir,
+                regionTitle = regionTitle,
+                rawMetadata = rawMetadata,
+                catalogRegions = _catalogRegions.value,
+                loadedPackageTitles = loadedPairs
+            )
+            targets.forEach { it.deleteRecursively() }
             invalidateTrailPackages()
             refreshActiveViewportOnExecutor(appCtx, lastViewportLat, lastViewportLon)
         }
@@ -1424,7 +1802,8 @@ object OfflineRegionHelper {
         centerLon: Double,
         halfLatSpan: Double,
         halfLonSpan: Double,
-        explicitTitle: String
+        explicitTitle: String,
+        presetId: String? = null
     ) {
         val offlineManager = OfflineManager.getInstance(context)
         offlineManager.setOfflineMapboxTileCountLimit(80000L)
@@ -1447,7 +1826,12 @@ object OfflineRegionHelper {
             1.0f
         )
 
-        val regionMeta = "Custom_${"%.2f".format(Locale.US, centerLat)}_${"%.2f".format(Locale.US, centerLon)}|$explicitTitle"
+        val metaPrefix = if (presetId != null && isValidPresetId(presetId)) {
+            "Preset_$presetId"
+        } else {
+            "Custom_${"%.2f".format(Locale.US, centerLat)}_${"%.2f".format(Locale.US, centerLon)}"
+        }
+        val regionMeta = "$metaPrefix|$explicitTitle"
         val metadata = regionMeta.toByteArray(StandardCharsets.UTF_8)
 
         synchronized(downloadLock) {

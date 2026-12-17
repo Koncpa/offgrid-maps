@@ -20,6 +20,7 @@ import cz.offgrid.maps.data.map.ContourTileManager
 import cz.offgrid.maps.data.map.OfflineRegionHelper
 import cz.offgrid.maps.data.map.StyleBuilder
 import cz.offgrid.maps.domain.model.TrackPoint
+import cz.offgrid.maps.domain.model.UnitSystem
 import org.maplibre.android.MapLibre
 import org.maplibre.android.camera.CameraPosition
 import org.maplibre.android.camera.CameraUpdateFactory
@@ -28,6 +29,7 @@ import org.maplibre.android.maps.MapLibreMap
 import org.maplibre.android.maps.MapView
 import org.maplibre.android.maps.Style
 import org.maplibre.android.offline.OfflineManager
+import org.maplibre.android.style.expressions.Expression
 import org.maplibre.android.style.layers.LineLayer
 import org.maplibre.android.style.layers.Property
 import org.maplibre.android.style.layers.PropertyFactory.*
@@ -68,6 +70,7 @@ fun MapLibreMapView(
     trackPoints: List<TrackPoint>,
     plannedRoutePoints: List<TrackPoint> = emptyList(),
     mbtilesFile: File?,
+    unitSystem: UnitSystem = UnitSystem.METRIC,
     modifier: Modifier = Modifier,
     onUserPanGesture: () -> Unit = {},
     onCameraZoomChanged: (Float) -> Unit = {},
@@ -79,6 +82,7 @@ fun MapLibreMapView(
     val currentOnUserPanGesture by rememberUpdatedState(onUserPanGesture)
     val currentOnCameraZoomChanged by rememberUpdatedState(onCameraZoomChanged)
     val currentOnMapReady by rememberUpdatedState(onMapReady)
+    val currentUnitSystem by rememberUpdatedState(unitSystem)
 
     RememberMapLibreInit(context)
 
@@ -90,6 +94,7 @@ fun MapLibreMapView(
     var lastRenderedPoisGeoJson by remember { mutableStateOf<String?>(null) }
     var lastRenderedTrackPoints by remember { mutableStateOf<List<TrackPoint>?>(null) }
     var lastRenderedPlannedRoute by remember { mutableStateOf<List<TrackPoint>?>(null) }
+    var lastAppliedUnitSystem by remember { mutableStateOf<UnitSystem?>(null) }
     val customContoursGeoJson by ContourTileManager.customContoursGeoJson.collectAsState()
     val customTrailsGeoJson by OfflineRegionHelper.customTrailsGeoJson.collectAsState()
     val customPoisGeoJson by OfflineRegionHelper.customPoisGeoJson.collectAsState()
@@ -122,11 +127,13 @@ fun MapLibreMapView(
                     level >= ComponentCallbacks2.TRIM_MEMORY_COMPLETE
                 ) {
                     mapView.onLowMemory()
+                    ContourTileManager.clearMemoryCache()
                 }
             }
             override fun onConfigurationChanged(newConfig: Configuration) = Unit
             override fun onLowMemory() {
                 mapView.onLowMemory()
+                ContourTileManager.clearMemoryCache()
             }
         }
         val appContext = context.applicationContext
@@ -147,6 +154,7 @@ fun MapLibreMapView(
                 Lifecycle.Event.ON_STOP -> {
                     mapView.onStop()
                     mapView.onLowMemory()
+                    ContourTileManager.clearMemoryCache()
                 }
                 Lifecycle.Event.ON_DESTROY -> mapView.onDestroy()
                 else -> Unit
@@ -206,7 +214,8 @@ fun MapLibreMapView(
                 .zoom(zoomLevel.toDouble())
                 .build()
 
-            val styleJson = StyleBuilder.createAmoledOutdoorStyle(mbtilesFile)
+            val initialUnitSystem = currentUnitSystem
+            val styleJson = StyleBuilder.createAmoledOutdoorStyle(mbtilesFile, initialUnitSystem)
             map.setStyle(Style.Builder().fromJson(styleJson)) { style ->
 
                 // 0. Source and layers for the active planned GPX route
@@ -267,6 +276,7 @@ fun MapLibreMapView(
                 lastRenderedPoisGeoJson = null
                 lastRenderedTrackPoints = null
                 lastRenderedPlannedRoute = null
+                lastAppliedUnitSystem = initialUnitSystem
                 isStyleLoaded = true
 
                 if (mbtilesFile == null) {
@@ -279,6 +289,24 @@ fun MapLibreMapView(
             }
 
             currentOnMapReady(map)
+        }
+    }
+
+    // Update contour and mountain peak elevation labels in-place when measurement units change (zero style reload)
+    LaunchedEffect(unitSystem, isStyleLoaded) {
+        val map = mapInstance ?: return@LaunchedEffect
+        val style = map.style ?: return@LaunchedEffect
+        if (isStyleLoaded && lastAppliedUnitSystem != unitSystem) {
+            val contourExpr = Expression.raw(StyleBuilder.contourLabelExpressionJson(unitSystem))
+            val peakExpr = Expression.raw(StyleBuilder.peakLabelExpressionJson(unitSystem))
+            style.getLayerAs<SymbolLayer>(StyleBuilder.LAYER_CONTOUR_LABELS)
+                ?.setProperties(textField(contourExpr))
+            style.getLayerAs<SymbolLayer>(StyleBuilder.LAYER_CUSTOM_CONTOUR_LABELS)
+                ?.setProperties(textField(contourExpr))
+            style.getLayerAs<SymbolLayer>(StyleBuilder.LAYER_MOUNTAIN_PEAKS)
+                ?.setProperties(textField(peakExpr))
+            lastAppliedUnitSystem = unitSystem
+            map.triggerRepaint()
         }
     }
 
@@ -377,7 +405,11 @@ fun MapLibreMapView(
         if (isStyleLoaded && isScreenVisible && !isSameRoutePoints(lastRenderedPlannedRoute, plannedRoutePoints)) {
             mapInstance?.style?.getSourceAs<GeoJsonSource>(PLANNED_ROUTE_SOURCE_ID)?.let { source ->
                 if (plannedRoutePoints.size >= 2) {
-                    val coords = plannedRoutePoints.map { Point.fromLngLat(it.longitude, it.latitude) }
+                    val displayPts = downsampleTrackForDisplay(
+                        plannedRoutePoints,
+                        maxPoints = MAX_RENDERED_PLANNED_ROUTE_POINTS
+                    )
+                    val coords = displayPts.map { Point.fromLngLat(it.longitude, it.latitude) }
                     val feature = Feature.fromGeometry(LineString.fromLngLats(coords))
                     source.setGeoJson(FeatureCollection.fromFeature(feature))
                 } else {
@@ -602,6 +634,7 @@ private fun RememberMapLibreInit(context: android.content.Context) {
 
 internal const val TRACK_POLYLINE_MIN_REDRAW_MS = 2500L
 internal const val MAX_RENDERED_TRACK_POINTS = 600
+internal const val MAX_RENDERED_PLANNED_ROUTE_POINTS = 2500
 
 /**
  * Returns true when [incoming] matches the list already pushed to MapLibre's GeoJsonSource,

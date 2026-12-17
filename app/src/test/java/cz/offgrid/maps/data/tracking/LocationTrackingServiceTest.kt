@@ -255,5 +255,65 @@ class LocationTrackingServiceTest {
 
         controller.destroy()
     }
+
+    @Test
+    fun finishTrackSaveOnDisk_preservesRecoveryCheckpointOnSaveError_andCheckpointThrottlesFlashWear() {
+        val points = listOf(
+            TrackPoint(46.0207, 7.7491, altitudeMeters = 1620.0, timestampMillis = 1_700_000_000_000L),
+            TrackPoint(46.0250, 7.7550, altitudeMeters = 1710.0, timestampMillis = 1_700_000_060_000L)
+        )
+        GpxExporter.saveRecoveryCheckpoint(context, points)
+        val recoveryFile = File(File(context.filesDir, "tracks"), ".active_recovery.gpx")
+        assertTrue(recoveryFile.exists())
+
+        // Simulated disk full / IOException during final save -> .active_recovery.gpx MUST survive!
+        val failedResult = LocationTrackingService.finishTrackSaveOnDisk(
+            context = context,
+            recordedPoints = points,
+            prefix = "hike",
+            saveFn = { _, _, _ -> throw java.io.IOException("Simulated disk full") }
+        )
+        assertEquals(null, failedResult)
+        assertTrue("Recovery checkpoint MUST remain intact when saveTrackToGpx fails!", recoveryFile.exists())
+
+        // Subsequent app startup recovers the preserved hike cleanly
+        val rescued = GpxExporter.recoverUnfinishedTrackIfAny(context)
+        assertNotNull("Preserved checkpoint must be recoverable on next launch", rescued)
+        assertEquals(2, GpxExporter.parseGpxFile(rescued!!).size)
+
+        // Empty (0-point) recording stop cleans up any stale recovery file
+        GpxExporter.saveRecoveryCheckpoint(context, points)
+        assertTrue(recoveryFile.exists())
+        LocationTrackingService.finishTrackSaveOnDisk(context, emptyList(), "hike")
+        assertFalse("0-point stop must clean recovery checkpoint", recoveryFile.exists())
+
+        // Checkpoint throttling: immediate on first 10 points, then throttled until MIN_CHECKPOINT_INTERVAL_MS
+        assertTrue(
+            LocationTrackingService.shouldWriteRecoveryCheckpoint(
+                totalPoints = 10,
+                lastCheckpointPoints = 0,
+                lastCheckpointElapsedMs = 0L,
+                nowElapsedMs = 15_000L
+            )
+        )
+        assertFalse(
+            "Second burst 20 s later must wait for MIN_CHECKPOINT_INTERVAL_MS to protect watch flash",
+            LocationTrackingService.shouldWriteRecoveryCheckpoint(
+                totalPoints = 22,
+                lastCheckpointPoints = 10,
+                lastCheckpointElapsedMs = 15_000L,
+                nowElapsedMs = 35_000L
+            )
+        )
+        assertTrue(
+            "After >= 120 s and >= 10 new points, checkpoint writes again",
+            LocationTrackingService.shouldWriteRecoveryCheckpoint(
+                totalPoints = 22,
+                lastCheckpointPoints = 10,
+                lastCheckpointElapsedMs = 15_000L,
+                nowElapsedMs = 136_000L
+            )
+        )
+    }
 }
 
